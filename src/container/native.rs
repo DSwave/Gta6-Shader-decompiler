@@ -68,9 +68,8 @@
 //! 0x12 16-byte blobs (0x10 is the shader hash).
 //! Unknown versions are rejected so a format change shows up as an error.
 
-use crate::error::ShaderError::{self, Malformed};
 use super::dxbc::{u32_at, u64_at};
-
+use crate::error::ShaderError::{self, Malformed};
 
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
@@ -601,6 +600,7 @@ pub(crate) struct Records {
     pub(crate) used: Vec<UsedResource>,
     /// A 0x42 record declares a sampler (class 3): one the code takes from
     /// the sampler heap, which no 0x41 record describes.
+    #[allow(dead_code)]
     pub(crate) heap_sampler: bool,
 }
 
@@ -689,10 +689,8 @@ pub(crate) fn records(data: &[u8], rules: RecordRules) -> Result<Records, Shader
 /// it is taken to run up to the next parameter's first dword, or to the end
 /// of the `user_sgprs` when it is the last (one dword in every program
 /// seen). Also refuses a layout that reaches past the user SGPRs.
-pub(crate) fn size_constants(
-    layout: &mut [RootParam],
-    user_sgprs: u32,
-) -> Result<(), ShaderError> {
+#[allow(dead_code)]
+pub(crate) fn size_constants(layout: &mut [RootParam], user_sgprs: u32) -> Result<(), ShaderError> {
     for i in 0..layout.len() {
         let first = u32::from(layout[i].user_data);
         if layout[i].root == RootType::Constants {
@@ -1558,7 +1556,12 @@ mod tests {
         short.extend_from_slice(&[0x99; 31]);
         let part = fspx_part(false, &short, 1);
         assert_eq!(fspx_program(&part).unwrap().used.len(), 1);
-        assert!(fspx_program(&fspx_part(false, &[], 1)).unwrap().used.is_empty());
+        assert!(
+            fspx_program(&fspx_part(false, &[], 1))
+                .unwrap()
+                .used
+                .is_empty()
+        );
     }
 
     #[test]

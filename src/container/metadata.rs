@@ -79,7 +79,11 @@ impl DxbcMetadata {
     pub fn parse(container: &Container<'_>) -> Self {
         let mut meta = DxbcMetadata {
             hash_hex: hex_digest(&container.digest),
-            parts: container.parts.iter().map(|p| p.fourcc.to_string()).collect(),
+            parts: container
+                .parts
+                .iter()
+                .map(|p| p.fourcc.to_string())
+                .collect(),
             ..Default::default()
         };
 
@@ -163,7 +167,10 @@ fn read_cstr(data: &[u8], off: usize) -> String {
     let Some(tail) = data.get(off..) else {
         return "UNKNOWN".into();
     };
-    let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len().min(64));
+    let len = tail
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(tail.len().min(64));
     String::from_utf8_lossy(&tail[..len]).into_owned()
 }
 
@@ -273,9 +280,12 @@ fn parse_rts0(data: &[u8]) -> (u32, Vec<RootParamInfo>) {
                 let reg = u32_at(data, data_off).unwrap_or(0);
                 let space = u32_at(data, data_off + 4).unwrap_or(0);
                 let vals = u32_at(data, data_off + 8).unwrap_or(0);
-                ("32BitConstants", format!("b{reg} space{space}, {vals} dwords"))
+                (
+                    "32BitConstants",
+                    format!("b{reg} space{space}, {vals} dwords"),
+                )
             }
-            2 | 3 | 4 => {
+            2..=4 => {
                 let reg = u32_at(data, data_off).unwrap_or(0);
                 let space = u32_at(data, data_off + 4).unwrap_or(0);
                 let label = match ptype {

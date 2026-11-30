@@ -1,23 +1,38 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use eframe::egui;
-use eframe::egui::{Color32, RichText, ScrollArea};
+use eframe::egui::{Color32, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Vec2};
 
-use crate::analysis::cfg::ControlFlowGraph;
-use crate::analysis::{ShaderAnalysis, analyze};
-use crate::container::metadata::DxbcMetadata;
-use crate::container::native::HwStage;
-use crate::container::{LoadedShader, ShaderBackend, collect_files, load_file, stage_short};
-use crate::pipeline::DecompiledShader;
+use gtavi_shader_decompiler::analysis::analyze;
+use gtavi_shader_decompiler::analysis::cfg::ControlFlowGraph;
+use gtavi_shader_decompiler::audit::{AuditControl, AuditReport, run_audit_with_options};
+use gtavi_shader_decompiler::backend::{
+    BackendTarget, CompileOutcome, compile_recompilable_hlsl_to_dxil,
+};
+use gtavi_shader_decompiler::container::metadata::DxbcMetadata;
+use gtavi_shader_decompiler::container::native::HwStage;
+use gtavi_shader_decompiler::container::{
+    LoadedShader, ShaderBackend, XboxContainerFacts, collect_files, load_file, stage_short,
+};
+use gtavi_shader_decompiler::decompiler::DecompileMode;
+use gtavi_shader_decompiler::export::build_export_package;
+use gtavi_shader_decompiler::isa::coverage::describe_instruction;
+use gtavi_shader_decompiler::pipeline::DecompiledShader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
     Split,
     Hlsl,
-    Disasm,
-    Ir,
     Cfg,
-    MetadataDiag,
+    RayTracingXbox,
+    ResourcesDeps,
+    BackendsValidation,
+    Compare,
+    BatchDashboard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,30 +42,58 @@ enum FilterMode {
     Spilled,
     Wave64Hazard,
     Barriers,
+    Dxil,
+    Issues,
 }
 
+#[derive(Clone)]
 struct ShaderEntry {
     loaded: LoadedShader,
     summary_insts: usize,
     bvh_ops: usize,
     wave64_hazards: usize,
     barriers: usize,
+    unknown_ops: usize,
+}
+
+enum BgMessage {
+    Progress {
+        done: usize,
+        total: usize,
+    },
+    LoadedWorkspace {
+        entries: Vec<ShaderEntry>,
+        audit: Box<Option<AuditReport>>,
+        label: String,
+    },
+    Error(String),
 }
 
 pub struct ShaderLabApp {
     entries: Vec<ShaderEntry>,
     selected: usize,
+    compare_idx: Option<usize>,
     active: Option<DecompiledShader>,
+    compare_active: Option<DecompiledShader>,
+    batch_audit: Option<AuditReport>,
     last_error: Option<String>,
     search: String,
     filter: FilterMode,
+    hlsl_mode: DecompileMode,
     tab: ViewTab,
     status: String,
+    selected_offset: Option<usize>,
+    selected_block: Option<usize>,
+    cfg_pan: Vec2,
+    cfg_zoom: f32,
+    bg_rx: Option<mpsc::Receiver<BgMessage>>,
+    bg_ctrl: Option<Arc<AuditControl>>,
+    bg_progress: Option<(usize, usize)>,
 }
 
 pub fn launch_gui(initial_path: Option<&Path>) -> Result<(), String> {
     let entries = if let Some(p) = initial_path {
-        load_entries_from_path(p)
+        load_entries_sync(p, 500)
     } else {
         vec![demo_entry()]
     };
@@ -58,19 +101,30 @@ pub fn launch_gui(initial_path: Option<&Path>) -> Result<(), String> {
     let mut app = ShaderLabApp {
         entries,
         selected: 0,
+        compare_idx: None,
         active: None,
+        compare_active: None,
+        batch_audit: None,
         last_error: None,
         search: String::new(),
         filter: FilterMode::All,
+        hlsl_mode: DecompileMode::Readable,
         tab: ViewTab::Split,
-        status: "Ready — open a .dxbc shader, XboxBvhBuilder.dll, or Victory shader cache folder".into(),
+        status: "Ready — open a shader, PE binary (XboxBvhBuilder.dll), or cache folder".into(),
+        selected_offset: None,
+        selected_block: None,
+        cfg_pan: Vec2::new(24.0, 24.0),
+        cfg_zoom: 1.0,
+        bg_rx: None,
+        bg_ctrl: None,
+        bg_progress: None,
     };
     app.select_index(0);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("GTA VI ShaderLab — RDNA2 / Xbox Series Decompiler")
-            .with_inner_size([1440.0, 900.0]),
+            .with_title("GTA VI ShaderLab — Reverse-Engineering Workbench")
+            .with_inner_size([1540.0, 940.0]),
         ..Default::default()
     };
 
@@ -78,27 +132,28 @@ pub fn launch_gui(initial_path: Option<&Path>) -> Result<(), String> {
         "GTA VI ShaderLab",
         options,
         Box::new(|cc| {
-            configure_dark_theme(&cc.egui_ctx);
+            configure_theme(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
     .map_err(|e| format!("failed to start GUI: {e}"))
 }
 
-fn configure_dark_theme(ctx: &egui::Context) {
+fn configure_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(18, 20, 26);
-    visuals.panel_fill = Color32::from_rgb(20, 22, 29);
-    visuals.extreme_bg_color = Color32::from_rgb(13, 15, 20);
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 31, 40);
-    visuals.selection.bg_fill = Color32::from_rgb(46, 108, 204);
+    visuals.window_fill = Color32::from_rgb(18, 20, 24);
+    visuals.panel_fill = Color32::from_rgb(22, 24, 29);
+    visuals.extreme_bg_color = Color32::from_rgb(14, 16, 20);
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(30, 33, 40);
+    visuals.selection.bg_fill = Color32::from_rgb(45, 98, 178);
+    visuals.window_corner_radius = egui::CornerRadius::same(2);
     ctx.set_visuals(visuals);
 }
 
 fn make_entry(loaded: LoadedShader) -> ShaderEntry {
-    let (summary_insts, bvh_ops, wave64_hazards, barriers) = match loaded.backend {
+    let (summary_insts, bvh_ops, wave64_hazards, barriers, unknown_ops) = match loaded.backend {
         ShaderBackend::NativeRdna2 => {
-            if let Ok(insts) = crate::isa::decode(&loaded.raw_code) {
+            if let Ok(insts) = gtavi_shader_decompiler::isa::decode(&loaded.raw_code) {
                 let cfg = ControlFlowGraph::build(&insts);
                 let a = analyze(&loaded, &insts, &cfg);
                 (
@@ -106,12 +161,13 @@ fn make_entry(loaded: LoadedShader) -> ShaderEntry {
                     a.ray_tracing_count,
                     a.wave64_hazard_count,
                     a.barrier_count,
+                    a.unknown_opcodes.len(),
                 )
             } else {
-                (0, 0, 0, 0)
+                (0, 0, 0, 0, 0)
             }
         }
-        ShaderBackend::DxilBitcode { .. } => (0, 0, 0, 0),
+        ShaderBackend::DxilBitcode { .. } => (0, 0, 0, 0, 0),
     };
     ShaderEntry {
         loaded,
@@ -119,10 +175,11 @@ fn make_entry(loaded: LoadedShader) -> ShaderEntry {
         bvh_ops,
         wave64_hazards,
         barriers,
+        unknown_ops,
     }
 }
 
-fn load_entries_from_path(path: &Path) -> Vec<ShaderEntry> {
+fn load_entries_sync(path: &Path, max_files: usize) -> Vec<ShaderEntry> {
     if path.is_file() {
         return load_file(path)
             .unwrap_or_default()
@@ -131,7 +188,7 @@ fn load_entries_from_path(path: &Path) -> Vec<ShaderEntry> {
             .collect();
     }
     if path.is_dir() {
-        let files = collect_files(path, Some(500));
+        let files = collect_files(path, Some(max_files));
         let mut out = Vec::new();
         for f in files {
             if let Ok(list) = load_file(&f) {
@@ -145,30 +202,23 @@ fn load_entries_from_path(path: &Path) -> Vec<ShaderEntry> {
     Vec::new()
 }
 
-/// Built-in RDNA2 sample demonstrating `saturate(a * b + c)` expression recovery.
 fn demo_entry() -> ShaderEntry {
     let words: [u32; 6] = [
-        // v_mul_f32_e32 v2, v0, v1
-        (0x08 << 25) | (2 << 17) | (1 << 9) | (256 + 0),
-        // v_add_f32_e32 v3, v2, v4
+        (0x08 << 25) | (2 << 17) | (1 << 9) | 256,
         (0x03 << 25) | (3 << 17) | (4 << 9) | (256 + 2),
-        // v_max_f32_e32 v5, 0.0, v3
         (0x10 << 25) | (5 << 17) | (3 << 9) | 128,
-        // v_min_f32_e32 v6, 1.0, v5
         (0x0f << 25) | (6 << 17) | (5 << 9) | 242,
-        // s_barrier
         0xBF8A_0000,
-        // s_endpgm
         0xBF81_0000,
     ];
     let mut bytes = Vec::with_capacity(24);
     for w in &words {
         bytes.extend_from_slice(&w.to_le_bytes());
     }
-    let loaded = LoadedShader {
+    make_entry(LoadedShader {
         id: "demo-saturate".into(),
-        display_name: "Demo_SaturateFMA (Built-In Sample)".into(),
-        source_path: PathBuf::from("<built-in>/demo.rdna2"),
+        display_name: "Demo_SaturateFMA (Synthetic RDNA2)".into(),
+        source_path: PathBuf::from("<synthetic>/demo.rdna2"),
         container_offset: 0,
         program_index: 0,
         backend: ShaderBackend::NativeRdna2,
@@ -181,24 +231,121 @@ fn demo_entry() -> ShaderEntry {
         cs_threads: Some([64, 1, 1]),
         user_sgprs: Some(2),
         is_spilled_user_data: false,
+        xbox_facts: XboxContainerFacts::default(),
         native: None,
         raw_code: bytes,
-    };
-    make_entry(loaded)
+    })
 }
 
 impl ShaderLabApp {
+    fn start_background_load(&mut self, path: PathBuf, max_files: Option<usize>) {
+        if let Some(ref c) = self.bg_ctrl {
+            c.cancel.store(true, Ordering::Relaxed);
+        }
+        let ctrl = Arc::new(AuditControl::default());
+        let ctrl_bg = ctrl.clone();
+        let (tx, rx) = mpsc::channel();
+        self.bg_ctrl = Some(ctrl);
+        self.bg_rx = Some(rx);
+        self.bg_progress = Some((0, 1));
+        self.status = format!("Scanning {} asynchronously...", path.display());
+
+        thread::spawn(move || {
+            let label = path.display().to_string();
+            let audit = run_audit_with_options(&path, max_files, false, true, Some(&ctrl_bg)).ok();
+            let files = if path.is_file() {
+                vec![path.clone()]
+            } else {
+                collect_files(&path, Some(max_files.unwrap_or(1000).min(1000)))
+            };
+            let total = files.len().max(1);
+            let mut entries = Vec::new();
+            for (idx, f) in files.into_iter().enumerate() {
+                if ctrl_bg.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(list) = load_file(&f) {
+                    for l in list {
+                        entries.push(make_entry(l));
+                    }
+                }
+                if idx % 20 == 0 {
+                    let _ = tx.send(BgMessage::Progress {
+                        done: idx + 1,
+                        total,
+                    });
+                }
+            }
+            if entries.is_empty() && audit.as_ref().is_none_or(|a| a.total_programs == 0) {
+                let _ = tx.send(BgMessage::Error(format!(
+                    "No DXBC, VSH1, or RDNA2 shaders decoded in {label}"
+                )));
+            } else {
+                let _ = tx.send(BgMessage::LoadedWorkspace {
+                    entries,
+                    audit: Box::new(audit),
+                    label,
+                });
+            }
+        });
+    }
+
+    fn poll_background(&mut self) {
+        let mut msgs = Vec::new();
+        if let Some(ref rx) = self.bg_rx {
+            while let Ok(msg) = rx.try_recv() {
+                msgs.push(msg);
+            }
+        }
+        let mut clear_rx = false;
+        for msg in msgs {
+            match msg {
+                BgMessage::Progress { done, total } => {
+                    self.bg_progress = Some((done, total));
+                    self.status = format!("Scanning asynchronously... ({done}/{total} files)");
+                }
+                BgMessage::LoadedWorkspace {
+                    entries,
+                    audit,
+                    label,
+                } => {
+                    let cnt = entries.len();
+                    self.entries = entries;
+                    self.batch_audit = *audit;
+                    self.selected_offset = None;
+                    self.selected_block = None;
+                    self.bg_progress = None;
+                    self.status = format!("Loaded {cnt} program(s) from {label}");
+                    self.select_index(0);
+                    clear_rx = true;
+                }
+                BgMessage::Error(e) => {
+                    self.last_error = Some(e);
+                    self.bg_progress = None;
+                    clear_rx = true;
+                }
+            }
+        }
+        if clear_rx {
+            self.bg_rx = None;
+            self.bg_ctrl = None;
+        }
+    }
+
     fn select_index(&mut self, idx: usize) {
         if let Some(entry) = self.entries.get(idx) {
             self.selected = idx;
+            self.selected_offset = None;
+            self.selected_block = None;
             match DecompiledShader::from_loaded(entry.loaded.clone()) {
                 Ok(dec) => {
                     self.status = format!(
-                        "Loaded {} ({} insts, {} blocks, {} loops)",
+                        "{} | {} insts | {} blks | {} loops | sem={}",
                         dec.loaded.display_name,
                         dec.analysis.total_instructions,
                         dec.analysis.basic_block_count,
-                        dec.analysis.loop_count
+                        dec.analysis.loop_count,
+                        &dec.analysis.semantic_hash[..8.min(dec.analysis.semantic_hash.len())]
                     );
                     self.active = Some(dec);
                     self.last_error = None;
@@ -210,64 +357,119 @@ impl ShaderLabApp {
             }
         }
     }
+
+    fn run_dxc_verify_on_active(&mut self) {
+        let Some(ref mut dec) = self.active else {
+            return;
+        };
+        let outcome = compile_recompilable_hlsl_to_dxil(
+            &dec.hlsl_recompilable,
+            dec.loaded.stage,
+            !dec.loaded.metadata.outputs.is_empty(),
+        );
+        match outcome {
+            CompileOutcome::CompiledVerified {
+                output_bytes,
+                tool_version,
+            } => {
+                dec.verification.compiled_dxil = Some(true);
+                dec.verification.compiled_note =
+                    format!("Compiled OK ({output_bytes} B DXIL) via {tool_version}");
+            }
+            CompileOutcome::BlockedUnsupportedOps { ops } => {
+                dec.verification.compiled_dxil = Some(false);
+                dec.verification.compiled_note =
+                    format!("Blocked by unsupported ops: {}", ops.join(", "));
+            }
+            CompileOutcome::CompilationFailed { stderr } => {
+                dec.verification.compiled_dxil = Some(false);
+                dec.verification.compiled_note = format!("DXC error: {stderr}");
+            }
+            CompileOutcome::ToolUnavailable { reason } => {
+                dec.verification.compiled_dxil = None;
+                dec.verification.compiled_note = reason;
+            }
+        }
+        self.status = dec.verification.compiled_note.clone();
+    }
 }
 
 impl eframe::App for ShaderLabApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background();
+        if self.bg_rx.is_some() {
+            ctx.request_repaint();
+        }
+
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("GTA VI ShaderLab")
-                        .size(18.0)
+                        .size(16.0)
                         .strong()
-                        .color(Color32::from_rgb(120, 190, 255)),
+                        .color(Color32::from_rgb(130, 195, 255)),
                 );
                 ui.separator();
-                if ui.button("Open File (.dxbc/.dll/blob)").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_file() {
-                        let loaded = load_entries_from_path(&path);
-                        if loaded.is_empty() {
-                            self.last_error = Some(format!("No RDNA2/DXBC shaders found in {}", path.display()));
-                        } else {
-                            self.entries = loaded;
-                            self.select_index(0);
-                        }
-                    }
+                if ui.button("Open File").clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                {
+                    self.start_background_load(path, None);
                 }
-                if ui.button("Scan Folder (first 500)").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        let loaded = load_entries_from_path(&dir);
-                        if loaded.is_empty() {
-                            self.last_error = Some(format!("No shaders found in {}", dir.display()));
-                        } else {
-                            self.entries = loaded;
-                            self.select_index(0);
-                        }
-                    }
+                if ui.button("Audit Folder").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.start_background_load(dir, Some(1000));
                 }
-                if ui.button("Built-in Sample").clicked() {
+                if ui.button("Synthetic Sample").clicked() {
                     self.entries = vec![demo_entry()];
+                    self.batch_audit = None;
                     self.select_index(0);
                 }
-                if let Some(ref dec) = self.active {
+                if let Some((d, t)) = self.bg_progress {
                     ui.separator();
-                    if ui.button("Export .hlsl").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_file_name(format!("{}.hlsl", dec.loaded.display_name))
+                    ui.label(format!("Scanning {d}/{t}..."));
+                    if ui.button("Cancel").clicked()
+                        && let Some(ref c) = self.bg_ctrl
+                    {
+                        c.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+
+                ui.separator();
+                ui.label("HLSL:");
+                ui.selectable_value(&mut self.hlsl_mode, DecompileMode::Exact, "Exact");
+                ui.selectable_value(&mut self.hlsl_mode, DecompileMode::Readable, "Readable");
+                ui.selectable_value(
+                    &mut self.hlsl_mode,
+                    DecompileMode::Recompilable,
+                    "Recompilable",
+                );
+
+                if self.active.is_some() {
+                    ui.separator();
+                    if ui.button("Verify DXC").clicked() {
+                        self.run_dxc_verify_on_active();
+                    }
+                    if ui.button("Export JSON v1").clicked()
+                        && let Some(ref dec) = self.active
+                        && let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(format!("{}.shaderlab.json", dec.loaded.display_name))
                             .save_file()
-                        {
-                            let _ = std::fs::write(&p, &dec.hlsl);
-                            self.status = format!("Saved {}", p.display());
+                    {
+                        let pkg = build_export_package(dec);
+                        if let Ok(txt) = serde_json::to_string_pretty(&pkg) {
+                            let _ = std::fs::write(&p, txt);
+                            self.status = format!("Exported JSON schema v1 -> {}", p.display());
                         }
                     }
-                    if ui.button("Export CFG .dot").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_file_name(format!("{}.dot", dec.loaded.display_name))
+                    if ui.button("Export HLSL").clicked()
+                        && let Some(ref dec) = self.active
+                        && let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(format!("{}.hlsl", dec.loaded.display_name))
                             .save_file()
-                        {
-                            let _ = std::fs::write(&p, &dec.dot_cfg);
-                            self.status = format!("Saved {}", p.display());
-                        }
+                    {
+                        let _ = std::fs::write(&p, &dec.hlsl_for(self.hlsl_mode).code);
+                        self.status = format!("Exported HLSL -> {}", p.display());
                     }
                 }
             });
@@ -279,67 +481,92 @@ impl eframe::App for ShaderLabApp {
             });
         });
 
-        egui::SidePanel::left("shader_list")
+        egui::SidePanel::left("explorer")
             .default_width(290.0)
             .show(ctx, |ui| {
-                ui.heading(format!("Workspace ({})", self.entries.len()));
+                ui.heading(format!("Explorer ({})", self.entries.len()));
                 ui.horizontal(|ui| {
-                    ui.label("Search:");
+                    ui.label("Filter:");
                     ui.text_edit_singleline(&mut self.search);
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.filter, FilterMode::All, "All");
-                    ui.selectable_value(&mut self.filter, FilterMode::RayTracing, "BVH/RT");
+                    ui.selectable_value(&mut self.filter, FilterMode::RayTracing, "RT/BVH");
                     ui.selectable_value(&mut self.filter, FilterMode::Spilled, "Spilled");
                     ui.selectable_value(&mut self.filter, FilterMode::Wave64Hazard, "Wave64");
                     ui.selectable_value(&mut self.filter, FilterMode::Barriers, "Sync");
+                    ui.selectable_value(&mut self.filter, FilterMode::Dxil, "DXIL");
+                    ui.selectable_value(&mut self.filter, FilterMode::Issues, "UnknownOps");
                 });
                 ui.separator();
 
                 let q = self.search.to_ascii_lowercase();
-                let mut picked = None;
+                let mut pick = None;
+                let mut pick_cmp = None;
                 ScrollArea::vertical().show(ui, |ui| {
                     for (idx, ent) in self.entries.iter().enumerate() {
-                        let pass_filter = match self.filter {
+                        let pass = match self.filter {
                             FilterMode::All => true,
                             FilterMode::RayTracing => ent.bvh_ops > 0,
                             FilterMode::Spilled => ent.loaded.is_spilled_user_data,
                             FilterMode::Wave64Hazard => ent.wave64_hazards > 0,
                             FilterMode::Barriers => ent.barriers > 0,
+                            FilterMode::Dxil => {
+                                matches!(ent.loaded.backend, ShaderBackend::DxilBitcode { .. })
+                            }
+                            FilterMode::Issues => ent.unknown_ops > 0,
                         };
-                        if !pass_filter {
+                        if !pass {
                             continue;
                         }
                         if !q.is_empty()
                             && !ent.loaded.display_name.to_ascii_lowercase().contains(&q)
-                            && !stage_short(ent.loaded.stage).to_ascii_lowercase().contains(&q)
+                            && !stage_short(ent.loaded.stage)
+                                .to_ascii_lowercase()
+                                .contains(&q)
                         {
                             continue;
                         }
-                        let selected = idx == self.selected;
+                        let is_sel = idx == self.selected;
                         let tag = if ent.bvh_ops > 0 {
                             " [RT]"
+                        } else if ent.unknown_ops > 0 {
+                            " [UNK]"
                         } else if ent.loaded.is_spilled_user_data {
                             " [SPILLED]"
                         } else {
                             ""
                         };
-                        let label = format!(
-                            "[{}] {}{}\n  {} insts | VGPR {} | Wave{}",
-                            stage_short(ent.loaded.stage),
-                            ent.loaded.display_name,
-                            tag,
-                            ent.summary_insts,
-                            ent.loaded.vgprs,
-                            if ent.loaded.wave64 { 64 } else { 32 }
+                        let resp = ui.selectable_label(
+                            is_sel,
+                            format!(
+                                "[{}] {}{}\n  {} ops | VGPR {} | Wave{}",
+                                stage_short(ent.loaded.stage),
+                                ent.loaded.display_name,
+                                tag,
+                                ent.summary_insts,
+                                ent.loaded.vgprs,
+                                if ent.loaded.wave64 { 64 } else { 32 }
+                            ),
                         );
-                        if ui.selectable_label(selected, label).clicked() {
-                            picked = Some(idx);
+                        if resp.clicked() {
+                            if ui.input(|i| i.modifiers.ctrl) {
+                                pick_cmp = Some(idx);
+                            } else {
+                                pick = Some(idx);
+                            }
                         }
                     }
                 });
-                if let Some(i) = picked {
+                if let Some(i) = pick {
                     self.select_index(i);
+                }
+                if let Some(c) = pick_cmp
+                    && let Some(ent) = self.entries.get(c)
+                {
+                    self.compare_idx = Some(c);
+                    self.compare_active = DecompiledShader::from_loaded(ent.loaded.clone()).ok();
+                    self.tab = ViewTab::Compare;
                 }
             });
 
@@ -348,197 +575,516 @@ impl eframe::App for ShaderLabApp {
                 ui.colored_label(Color32::LIGHT_RED, err);
             }
             let Some(ref dec) = self.active else {
-                ui.label("Select a shader from the left sidebar.");
+                ui.label("Select a shader in Explorer.");
                 return;
             };
 
-            draw_header_stats(ui, dec);
-            ui.add_space(6.0);
-            draw_distribution_bar(ui, &dec.analysis);
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, ViewTab::Split, "Split (Assembly + HLSL)");
-                ui.selectable_value(&mut self.tab, ViewTab::Hlsl, "Reconstructed HLSL");
-                ui.selectable_value(&mut self.tab, ViewTab::Disasm, "SP3 Disassembly");
-                ui.selectable_value(&mut self.tab, ViewTab::Ir, "ShaderLab SSA IR");
-                ui.selectable_value(&mut self.tab, ViewTab::Cfg, "Control Flow Graph");
-                ui.selectable_value(&mut self.tab, ViewTab::MetadataDiag, "Resources & Diagnostics");
+            draw_summary_strip(ui, dec);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.tab, ViewTab::Split, "Disasm | IR | HLSL");
+                ui.selectable_value(&mut self.tab, ViewTab::Hlsl, "HLSL View");
+                ui.selectable_value(&mut self.tab, ViewTab::Cfg, "Interactive CFG");
+                ui.selectable_value(&mut self.tab, ViewTab::RayTracingXbox, "Ray-Tracing & Xbox ABI");
+                ui.selectable_value(&mut self.tab, ViewTab::ResourcesDeps, "Resources, Deps & Docs");
+                ui.selectable_value(&mut self.tab, ViewTab::BackendsValidation, "Backends & Validation");
+                ui.selectable_value(&mut self.tab, ViewTab::Compare, "Compare (Ctrl+Click)");
+                ui.selectable_value(&mut self.tab, ViewTab::BatchDashboard, "Batch Dashboard");
             });
             ui.separator();
 
             match self.tab {
-                ViewTab::Split => {
-                    ui.columns(2, |cols| {
-                        cols[0].heading("Guest Assembly (RDNA2 SP3)");
-                        code_scroll(&mut cols[0], "disasm_split", &dec.disasm);
-                        cols[1].heading("Reconstructed HLSL");
-                        code_scroll(&mut cols[1], "hlsl_split", &dec.hlsl);
-                    });
+                ViewTab::Split => self.draw_split_view(ui),
+                ViewTab::Hlsl => {
+                    let hlsl = dec.hlsl_for(self.hlsl_mode);
+                    if hlsl.used_irreducible_fallback {
+                        ui.colored_label(Color32::YELLOW, "Notice: Irreducible CFG emitted via deterministic switch state machine.");
+                    }
+                    let sel = self.selected_offset;
+                    draw_hlsl_with_sync(ui, hlsl, sel);
                 }
-                ViewTab::Hlsl => code_scroll(ui, "hlsl_full", &dec.hlsl),
-                ViewTab::Disasm => code_scroll(ui, "disasm_full", &dec.disasm),
-                ViewTab::Ir => code_scroll(ui, "ir_full", &dec.ir_text),
-                ViewTab::Cfg => {
-                    ui.label(format!(
-                        "CFG: {} basic blocks, {} natural loops",
-                        dec.cfg.blocks.len(),
-                        dec.cfg.loops.len()
-                    ));
-                    ui.columns(2, |cols| {
-                        cols[0].heading("Mermaid Graph");
-                        code_scroll(&mut cols[0], "mermaid_cfg", &dec.mermaid_cfg);
-                        cols[1].heading("Graphviz DOT");
-                        code_scroll(&mut cols[1], "dot_cfg", &dec.dot_cfg);
-                    });
-                }
-                ViewTab::MetadataDiag => draw_metadata_and_diag(ui, dec),
+                ViewTab::Cfg => self.draw_interactive_cfg(ui),
+                ViewTab::RayTracingXbox => draw_rt_and_xbox(ui, dec),
+                ViewTab::ResourcesDeps => draw_resources_and_docs(ui, dec, self.selected_offset),
+                ViewTab::BackendsValidation => draw_backends_and_validation(ui, dec),
+                ViewTab::Compare => draw_compare_view(ui, dec, self.compare_active.as_ref(), self.hlsl_mode),
+                ViewTab::BatchDashboard => draw_batch_dashboard(ui, self.batch_audit.as_ref()),
             }
         });
     }
 }
 
-fn draw_header_stats(ui: &mut egui::Ui, dec: &DecompiledShader) {
+impl ShaderLabApp {
+    fn draw_split_view(&mut self, ui: &mut egui::Ui) {
+        let Some(ref dec) = self.active else {
+            return;
+        };
+        let hlsl = dec.hlsl_for(self.hlsl_mode).clone();
+        let disasm_lines: Vec<&str> = dec.disasm.lines().collect();
+        let line_map: BTreeMap<usize, usize> = dec.disasm_line_offsets.iter().copied().collect();
+        let mut clicked_off = self.selected_offset;
+        let ir_text = dec.ir_text.clone();
+
+        ui.columns(3, |cols| {
+            cols[0].heading("Guest RDNA2 (click line to sync)");
+            ScrollArea::vertical()
+                .id_salt("dis_sync")
+                .show(&mut cols[0], |ui| {
+                    for (i, line) in disasm_lines.iter().enumerate() {
+                        let lnum = i + 1;
+                        let off_here = line_map.get(&lnum).copied();
+                        let is_sel = off_here.is_some() && off_here == clicked_off;
+                        let col = if line.contains("[CONSOLE/SPEC]") {
+                            Color32::from_rgb(245, 185, 80)
+                        } else if line.contains("[UNKNOWN_OPCODE") {
+                            Color32::from_rgb(255, 100, 100)
+                        } else if line.trim_start().starts_with(';') {
+                            Color32::from_rgb(130, 170, 210)
+                        } else {
+                            Color32::from_rgb(220, 224, 232)
+                        };
+                        let resp = ui
+                            .selectable_label(is_sel, RichText::new(*line).monospace().color(col));
+                        if resp.clicked()
+                            && let Some(o) = off_here
+                        {
+                            clicked_off = Some(o);
+                        }
+                    }
+                });
+
+            cols[1].heading("ShaderLab Typed SSA IR");
+            ScrollArea::vertical()
+                .id_salt("ir_sync")
+                .show(&mut cols[1], |ui| {
+                    let tag_pat = clicked_off.map(|o| format!("@{o:#06x}"));
+                    for line in ir_text.lines() {
+                        let hl = tag_pat.as_ref().is_some_and(|p| line.contains(p));
+                        let col = if hl {
+                            Color32::from_rgb(255, 225, 120)
+                        } else if line.trim_start().starts_with("//") {
+                            Color32::GRAY
+                        } else {
+                            Color32::from_rgb(200, 225, 200)
+                        };
+                        let _ = ui.selectable_label(hl, RichText::new(line).monospace().color(col));
+                    }
+                });
+
+            cols[2].heading(format!("Decompiled HLSL ({})", self.hlsl_mode.label()));
+            draw_hlsl_with_sync(&mut cols[2], &hlsl, clicked_off);
+        });
+
+        self.selected_offset = clicked_off;
+    }
+
+    fn draw_interactive_cfg(&mut self, ui: &mut egui::Ui) {
+        let Some(ref dec) = self.active else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Blocks: {} | Loops: {} | Drag to pan, +/- to zoom",
+                dec.cfg.blocks.len(),
+                dec.cfg.loops.len()
+            ));
+            if ui.button("Zoom +").clicked() {
+                self.cfg_zoom = (self.cfg_zoom * 1.2).min(2.5);
+            }
+            if ui.button("Zoom -").clicked() {
+                self.cfg_zoom = (self.cfg_zoom / 1.2).max(0.4);
+            }
+            if ui.button("Reset View").clicked() {
+                self.cfg_pan = Vec2::new(24.0, 24.0);
+                self.cfg_zoom = 1.0;
+            }
+        });
+
+        let avail = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(avail.x.max(400.0), (avail.y - 120.0).max(260.0)),
+            Sense::drag(),
+        );
+        if resp.dragged() {
+            self.cfg_pan += resp.drag_delta();
+        }
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 2.0, Color32::from_rgb(15, 17, 22));
+
+        let cols = ((dec.cfg.blocks.len() as f32).sqrt().ceil() as usize).max(1);
+        let bw = 155.0 * self.cfg_zoom;
+        let bh = 56.0 * self.cfg_zoom;
+        let gx = 42.0 * self.cfg_zoom;
+        let gy = 38.0 * self.cfg_zoom;
+
+        let mut rects = Vec::with_capacity(dec.cfg.blocks.len());
+        for (idx, b) in dec.cfg.blocks.iter().enumerate() {
+            let row = idx / cols;
+            let col = idx % cols;
+            let x = rect.left() + self.cfg_pan.x + col as f32 * (bw + gx);
+            let y = rect.top() + self.cfg_pan.y + row as f32 * (bh + gy);
+            rects.push((
+                b.id,
+                Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, bh)),
+            ));
+        }
+
+        // Draw edges
+        for b in &dec.cfg.blocks {
+            let from_r = rects[b.id].1;
+            for edge in &b.succs {
+                if let Some(&(_, to_r)) = rects.get(edge.to) {
+                    let col = if edge.is_backedge {
+                        Color32::from_rgb(235, 95, 95)
+                    } else {
+                        Color32::from_rgb(100, 170, 235)
+                    };
+                    painter.line_segment(
+                        [from_r.center_bottom(), to_r.center_top()],
+                        Stroke::new(1.5_f32, col),
+                    );
+                }
+            }
+        }
+
+        // Draw blocks
+        for (id, r) in &rects {
+            let b = &dec.cfg.blocks[*id];
+            let is_loop = dec.cfg.loop_for_header(*id).is_some();
+            let fill = if self.selected_block == Some(*id) {
+                Color32::from_rgb(45, 78, 130)
+            } else if is_loop {
+                Color32::from_rgb(46, 38, 62)
+            } else {
+                Color32::from_rgb(28, 32, 40)
+            };
+            painter.rect_filled(*r, 2.0_f32, fill);
+            painter.rect_stroke(
+                *r,
+                2.0_f32,
+                Stroke::new(1.0_f32, Color32::from_rgb(80, 90, 110)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                r.left_top() + Vec2::new(6.0, 5.0),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "B{} ({} ops)\n{:#x}..{:#x}",
+                    b.id,
+                    b.inst_indices.len(),
+                    b.start_offset,
+                    b.end_offset
+                ),
+                egui::FontId::monospace(11.0 * self.cfg_zoom.clamp(0.7, 1.3)),
+                Color32::WHITE,
+            );
+            let clk = ui.interact(*r, egui::Id::new(("cfg_blk", *id)), Sense::click());
+            if clk.clicked() {
+                self.selected_block = Some(*id);
+                self.selected_offset = Some(b.start_offset);
+            }
+        }
+    }
+}
+
+fn draw_hlsl_with_sync(
+    ui: &mut egui::Ui,
+    hlsl: &gtavi_shader_decompiler::decompiler::DecompiledHlsl,
+    selected_off: Option<usize>,
+) {
+    let mut synced_lines = Vec::new();
+    if let Some(off) = selected_off {
+        for s in &hlsl.spans {
+            if s.guest_offset == Some(off) {
+                synced_lines.push(s.hlsl_line);
+            }
+        }
+    }
+    ScrollArea::vertical()
+        .id_salt("hlsl_scroll")
+        .show(ui, |ui| {
+            for (i, line) in hlsl.code.lines().enumerate() {
+                let lnum = i + 1;
+                let hl = synced_lines.contains(&lnum);
+                let col = if hl {
+                    Color32::from_rgb(255, 225, 110)
+                } else if line.contains("UNSUPPORTED") {
+                    Color32::from_rgb(255, 110, 110)
+                } else if line.trim_start().starts_with("//") {
+                    Color32::from_rgb(130, 165, 130)
+                } else {
+                    Color32::from_rgb(220, 228, 240)
+                };
+                let _ = ui.selectable_label(hl, RichText::new(line).monospace().color(col));
+            }
+        });
+}
+
+fn draw_summary_strip(ui: &mut egui::Ui, dec: &DecompiledShader) {
     let a = &dec.analysis;
     ui.horizontal_wrapped(|ui| {
-        stat_card(
-            ui,
-            "Architecture",
-            &format!("RDNA2 / Wave{}", if dec.loaded.wave64 { 64 } else { 32 }),
-            Color32::from_rgb(100, 180, 255),
-        );
-        stat_card(
-            ui,
-            "Stage",
-            stage_short(dec.loaded.stage),
-            Color32::from_rgb(140, 220, 140),
-        );
-        stat_card(
-            ui,
-            "Instructions",
-            &format!("{}", a.total_instructions),
-            Color32::WHITE,
-        );
-        stat_card(
-            ui,
-            "Console / Spec",
-            &format!("{}", a.console_only_count),
-            if a.console_only_count > 0 {
-                Color32::from_rgb(255, 190, 90)
-            } else {
-                Color32::LIGHT_GRAY
-            },
-        );
-        stat_card(
-            ui,
-            "VGPR / SGPR",
-            &format!("{} / {}", dec.loaded.vgprs, dec.loaded.sgprs),
-            if dec.loaded.vgprs >= 96 {
-                Color32::from_rgb(255, 110, 110)
-            } else {
-                Color32::from_rgb(180, 230, 180)
-            },
-        );
-        stat_card(
-            ui,
-            "CFG",
-            &format!("{} blks / {} loops", a.basic_block_count, a.loop_count),
-            Color32::from_rgb(200, 180, 255),
-        );
+        ui.strong(format!(
+            "{} [{}]",
+            dec.loaded.display_name,
+            stage_short(dec.loaded.stage)
+        ));
+        ui.separator();
+        ui.label(format!("Wave{}", if dec.loaded.wave64 { 64 } else { 32 }));
+        ui.separator();
+        ui.label(format!("{} insts", a.total_instructions));
+        ui.separator();
+        ui.label(format!(
+            "VGPR={} SGPR={} LDS={}B",
+            dec.loaded.vgprs, dec.loaded.sgprs, dec.loaded.lds_bytes
+        ));
+        ui.separator();
+        ui.label(format!(
+            "CF: {} blks / {} loops",
+            a.basic_block_count, a.loop_count
+        ));
+        ui.separator();
+        ui.label(format!(
+            "DXC Verified: {:?}",
+            dec.verification.compiled_dxil
+        ));
+        ui.separator();
+        ui.label(format!(
+            "Hash: {}",
+            &a.semantic_hash[..8.min(a.semantic_hash.len())]
+        ));
     });
 }
 
-fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, val_color: Color32) {
-    egui::Frame::new()
-        .fill(Color32::from_rgb(28, 32, 42))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(title).small().color(Color32::GRAY));
-                ui.label(RichText::new(value).size(15.0).strong().color(val_color));
-            });
-        });
+fn draw_rt_and_xbox(ui: &mut egui::Ui, dec: &DecompiledShader) {
+    ScrollArea::vertical().show(ui, |ui| {
+        ui.heading("Ray-Tracing & BVH Traversal Analysis");
+        ui.monospace(format!("Candidate Status: {:?}", dec.ray_tracing.candidate_status));
+        ui.monospace(format!(
+            "BVH Calls: {} | Loops w/ BVH: {} | LDS Stack: {} | Scratch Stack: {} | Global Loads: {} | Atomics: {}",
+            dec.ray_tracing.bvh_call_count,
+            dec.ray_tracing.traversal_loop_count,
+            dec.ray_tracing.uses_lds_traversal_stack,
+            dec.ray_tracing.uses_scratch_stack,
+            dec.ray_tracing.global_pointer_loads,
+            dec.ray_tracing.buffer_atomics,
+        ));
+        for r in &dec.ray_tracing.eligibility_reasons {
+            ui.colored_label(Color32::from_rgb(130, 220, 140), format!("+ {r}"));
+        }
+        for b in &dec.ray_tracing.blockers {
+            ui.colored_label(Color32::from_rgb(255, 175, 90), format!("- {b}"));
+        }
+        ui.separator();
+        ui.heading("Xbox Scarlett Container & ABI Research");
+        ui.monospace(format!(
+            "Spilled User-Data: {} (slots={}) | 40-bit VA assumptions: {} | XDAT: {} | xbop: {} | VSH1: {}",
+            dec.xbox.spilled_user_data,
+            dec.xbox.spilled_root_slot_count,
+            dec.xbox.has_raw_40bit_va_assumptions,
+            dec.xbox.has_xdat,
+            dec.xbox.has_xbop,
+            dec.xbox.is_vsh1_cache_wrapper
+        ));
+        for n in &dec.xbox.wave_dependency_notes {
+            ui.monospace(format!("  Wave: {n}"));
+        }
+        for n in &dec.xbox.synchronization_notes {
+            ui.monospace(format!("  Sync: {n}"));
+        }
+        ui.separator();
+        ui.heading("Diagnostics");
+        for d in &dec.analysis.diagnostics {
+            ui.monospace(format!("[{}] {}: {}", d.severity, d.code, d.message));
+        }
+    });
 }
 
-fn draw_distribution_bar(ui: &mut egui::Ui, a: &ShaderAnalysis) {
-    let tot = a.total_instructions.max(1) as f32;
-    let items = [
-        ("ALU", a.arithmetic_count, Color32::from_rgb(76, 154, 246)),
-        ("Mem", a.memory_count, Color32::from_rgb(70, 195, 140)),
-        ("CF", a.control_flow_count, Color32::from_rgb(175, 125, 240)),
-        ("RT/BVH", a.ray_tracing_count, Color32::from_rgb(245, 158, 56)),
-        ("Sync/Spec", a.special_sync_count, Color32::from_rgb(235, 95, 95)),
-    ];
-
-    ui.horizontal(|ui| {
-        for (name, cnt, col) in items {
-            let pct = (cnt as f32) * 100.0 / tot;
-            ui.colored_label(col, format!("{name}: {cnt} ({pct:.1}%)"));
+fn draw_resources_and_docs(ui: &mut egui::Ui, dec: &DecompiledShader, selected_off: Option<usize>) {
+    ScrollArea::vertical().show(ui, |ui| {
+        if let Some(off) = selected_off
+            && let Some(inst) = dec.instructions.iter().find(|i| i.offset == off)
+        {
+            let sem = describe_instruction(inst);
+            ui.heading(format!(
+                "Selected Instruction @ {off:#06x}: {}",
+                sem.mnemonic
+            ));
+            ui.monospace(format!(
+                "Encoding: {} | Category: {} | HLSL={:?} DXIL={:?} SPIRV={:?}",
+                sem.encoding, sem.category, sem.hlsl_support, sem.dxil_support, sem.spirv_support
+            ));
+            ui.label(sem.summary);
             ui.separator();
         }
-    });
 
-    let avail = ui.available_width().max(100.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(avail, 10.0), egui::Sense::hover());
-    let painter = ui.painter();
-    let mut x = rect.left();
-    for (_, cnt, col) in items {
-        let w = (cnt as f32 / tot) * rect.width();
-        if w > 0.5 {
-            painter.rect_filled(
-                egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height())),
-                0.0,
-                col,
-            );
-            x += w;
-        }
-    }
-}
-
-fn draw_metadata_and_diag(ui: &mut egui::Ui, dec: &DecompiledShader) {
-    ScrollArea::vertical().show(ui, |ui| {
-        ui.heading("Diagnostics & Translation Analysis");
-        if dec.analysis.diagnostics.is_empty() {
-            ui.label("No major translation hazards detected.");
-        } else {
-            for d in &dec.analysis.diagnostics {
-                let col = match d.severity.as_str() {
-                    "HIGH" => Color32::from_rgb(255, 110, 110),
-                    "WARN" => Color32::from_rgb(255, 195, 90),
-                    _ => Color32::from_rgb(130, 195, 255),
-                };
-                ui.colored_label(col, format!("[{}] {}: {}", d.severity, d.code, d.message));
-            }
-        }
-        ui.separator();
-        ui.heading("Console / Special Opcodes");
-        for (op, cnt) in &dec.analysis.console_only_opcodes {
-            ui.monospace(format!("  {op:<36} x{cnt}"));
-        }
-        ui.separator();
-        ui.heading("Container Metadata & Root Signature");
-        ui.monospace(format!("Hash: {}", dec.loaded.metadata.hash_hex));
-        ui.monospace(format!("DXBC Parts: {:?}", dec.loaded.metadata.parts));
+        ui.heading("Metadata & Signatures (ISG1 / OSG1 / RTS0)");
+        ui.monospace(format!(
+            "Digest: {} | Parts: {:?}",
+            dec.loaded.metadata.hash_hex, dec.loaded.metadata.parts
+        ));
         if let Some(ref pdb) = dec.loaded.metadata.pdb_path {
             ui.monospace(format!("PDB: {pdb}"));
         }
         for p in &dec.loaded.metadata.root_params {
-            ui.monospace(format!("  Slot[{}] {} ({}) {}", p.slot, p.kind, p.visibility, p.detail));
+            ui.monospace(format!(
+                "  Root[{}] {} ({}) {}",
+                p.slot, p.kind, p.visibility, p.detail
+            ));
+        }
+        for el in &dec.loaded.metadata.inputs {
+            ui.monospace(format!(
+                "  In  r{}: {}{} ({} {})",
+                el.register,
+                el.semantic_name,
+                el.semantic_index,
+                el.component_type,
+                el.mask_str()
+            ));
+        }
+        for el in &dec.loaded.metadata.outputs {
+            ui.monospace(format!(
+                "  Out r{}: {}{} ({} {})",
+                el.register,
+                el.semantic_name,
+                el.semantic_index,
+                el.component_type,
+                el.mask_str()
+            ));
+        }
+
+        ui.separator();
+        ui.heading(format!(
+            "Memory Dependencies ({})",
+            dec.ir_readable.memory_deps.len()
+        ));
+        for dep in dec.ir_readable.memory_deps.iter().take(40) {
+            ui.monospace(format!(
+                "  B{} {:#06x} -> {:#06x}  [{:?}] {}",
+                dep.block_id, dep.from_offset, dep.to_offset, dep.space, dep.kind
+            ));
+        }
+
+        ui.separator();
+        ui.heading(format!(
+            "SSA Register & Value Table ({} values)",
+            dec.ir_readable.values.len()
+        ));
+        for (id, meta) in dec.ir_readable.values.iter().take(80) {
+            ui.monospace(format!(
+                "  %{id:<4} {:<6} reg={:<4} {:?}/{:?}/{:?} uses={}",
+                meta.ty.hlsl_name(),
+                meta.reg_hint,
+                meta.width,
+                meta.uniformity,
+                meta.precision,
+                meta.use_count
+            ));
         }
     });
 }
 
-fn code_scroll(ui: &mut egui::Ui, id: &str, text: &str) {
-    let mut view = text.to_owned();
-    ScrollArea::vertical()
-        .id_salt(id)
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut view)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
-                    .interactive(true),
-            );
-        });
+fn draw_backends_and_validation(ui: &mut egui::Ui, dec: &DecompiledShader) {
+    ScrollArea::vertical().show(ui, |ui| {
+        ui.heading("5-Stage Verification Status");
+        let v = &dec.verification;
+        ui.monospace(format!("1. Decoded:              {}", v.decoded));
+        ui.monospace(format!("2. Lifted (all ops):     {}", v.lifted));
+        ui.monospace(format!("3. Decompiled HLSL:      {}", v.decompiled));
+        ui.monospace(format!("4. Compiled DXIL (DXC):  {:?} — {}", v.compiled_dxil, v.compiled_note));
+        ui.monospace(format!("5. Semantic Validation:  {:?} — {}", v.semantically_validated, v.validation_note));
+        ui.separator();
+
+        ui.heading("Backend Capability Matrix");
+        for sum in &dec.backend_report.summaries {
+            let name = match sum.backend {
+                BackendTarget::Hlsl => "HLSL",
+                BackendTarget::Dxil => "DXIL",
+                BackendTarget::Spirv => "SPIR-V",
+            };
+            ui.monospace(format!(
+                "{name:<7} Native={} Lowered={} Emulated={} Partial={} Unsupported={} Blockers={:?}",
+                sum.native_count,
+                sum.lowered_count,
+                sum.emulated_count,
+                sum.partial_count,
+                sum.unsupported_count,
+                sum.blockers
+            ));
+        }
+        ui.monospace(format!(
+            "Detected tools: dxc={:?}, spirv-val={:?}",
+            dec.backend_report.dxc_path, dec.backend_report.spirv_val_path
+        ));
+    });
+}
+
+fn draw_compare_view(
+    ui: &mut egui::Ui,
+    a: &DecompiledShader,
+    b_opt: Option<&DecompiledShader>,
+    mode: DecompileMode,
+) {
+    let Some(b) = b_opt else {
+        ui.label("Ctrl+Click any second shader in the Explorer sidebar to compare side-by-side.");
+        return;
+    };
+    ui.monospace(format!(
+        "A: {} ({} insts, VGPR {}, Wave{}, hash {})  vs  B: {} ({} insts, VGPR {}, Wave{}, hash {})",
+        a.loaded.display_name,
+        a.analysis.total_instructions,
+        a.loaded.vgprs,
+        if a.loaded.wave64 { 64 } else { 32 },
+        &a.analysis.semantic_hash[..8],
+        b.loaded.display_name,
+        b.analysis.total_instructions,
+        b.loaded.vgprs,
+        if b.loaded.wave64 { 64 } else { 32 },
+        &b.analysis.semantic_hash[..8],
+    ));
+    ui.separator();
+    ui.columns(2, |cols| {
+        cols[0].heading(&a.loaded.display_name);
+        draw_hlsl_with_sync(&mut cols[0], a.hlsl_for(mode), None);
+        cols[1].heading(&b.loaded.display_name);
+        draw_hlsl_with_sync(&mut cols[1], b.hlsl_for(mode), None);
+    });
+}
+
+fn draw_batch_dashboard(ui: &mut egui::Ui, report_opt: Option<&AuditReport>) {
+    let Some(r) = report_opt else {
+        ui.label("Open a multi-shader file (like XboxBvhBuilder.dll) or folder to view the Batch Dashboard.");
+        return;
+    };
+    ScrollArea::vertical().show(ui, |ui| {
+        ui.heading("Batch Shader Audit Dashboard");
+        ui.monospace(format!(
+            "Source: {}\nPrograms: {} ({} RDNA2, {} DXIL) | Time: {:.1} ms | Cache Hits: {} | Failures: {}",
+            r.scanned_path,
+            r.total_programs,
+            r.rdna2_programs,
+            r.dxil_programs,
+            r.elapsed_ms,
+            r.cache_hits,
+            r.decode_failures
+        ));
+        ui.monospace(format!(
+            "Instruction Coverage: {:.2}% ({} decoded, {} unknown) | Avg VGPR: {:.1} | Avg Divergent Branches: {:.1}%",
+            r.instruction_coverage_pct,
+            r.total_instructions_decoded,
+            r.total_unknown_opcodes,
+            r.avg_vgprs,
+            r.avg_divergence_pct
+        ));
+        ui.monospace(format!("By Stage: {:?}", r.by_stage));
+        ui.separator();
+        ui.heading(format!("Duplicate Semantic Clusters ({})", r.duplicate_semantic_clusters));
+        for cl in &r.top_similarity_groups {
+            ui.monospace(format!("  {} (x{}): {:?}", &cl.semantic_hash[..12], cl.count, cl.sample_names));
+        }
+        ui.separator();
+        ui.heading("Top Console / Special Instructions");
+        for (op, cnt) in r.top_console_opcodes.iter().take(20) {
+            ui.monospace(format!("  {op:<32} {cnt}"));
+        }
+    });
 }

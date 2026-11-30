@@ -96,7 +96,10 @@ impl ControlFlowGraph {
             }
             let last = &insts[end_i];
             let ends_with_endpgm = last.name().is_some_and(|n| {
-                matches!(n, "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done")
+                matches!(
+                    n,
+                    "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done"
+                )
             });
             blocks.push(BasicBlock {
                 id: bid,
@@ -171,8 +174,8 @@ impl ControlFlowGraph {
 
         // Identify backedges (edge u -> h where h dominates u)
         let mut backedges_by_header: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for u in 0..blocks.len() {
-            for edge in &mut blocks[u].succs {
+        for (u, blk) in blocks.iter_mut().enumerate() {
+            for edge in &mut blk.succs {
                 if dominates(&idom, edge.to, u) {
                     edge.is_backedge = true;
                     backedges_by_header.entry(edge.to).or_default().push(u);
@@ -218,7 +221,8 @@ impl ControlFlowGraph {
     }
 
     pub fn to_dot(&self, insts: &[Instruction], wave64: bool) -> String {
-        let mut out = String::from("digraph ShaderCFG {\n  node [shape=box, fontname=\"Consolas\"];\n");
+        let mut out =
+            String::from("digraph ShaderCFG {\n  node [shape=box, fontname=\"Consolas\"];\n");
         for b in &self.blocks {
             let first = insts[b.inst_indices[0]].text(wave64);
             let last = insts[*b.inst_indices.last().unwrap()].text(wave64);

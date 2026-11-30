@@ -7,10 +7,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::ShaderError;
-use dxbc::{Container, u32_at};
+use dxbc::{Container, FourCC, u32_at};
 use dxil::{DxilProgram, ShaderKind};
 use metadata::DxbcMetadata;
 use native::{HwStage, NativeProgram, native_programs};
+
+#[derive(Debug, Clone, Default)]
+pub struct XdatRawEntry {
+    pub index: usize,
+    pub kind: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct XboxContainerFacts {
+    pub is_vsh1_wrapper: bool,
+    pub has_xdat: bool,
+    pub has_xbop: bool,
+    pub xdat_entries: Vec<XdatRawEntry>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShaderBackend {
@@ -39,6 +55,7 @@ pub struct LoadedShader {
     pub cs_threads: Option<[u32; 3]>,
     pub user_sgprs: Option<u8>,
     pub is_spilled_user_data: bool,
+    pub xbox_facts: XboxContainerFacts,
     pub native: Option<NativeProgram>,
     pub raw_code: Vec<u8>,
 }
@@ -59,33 +76,36 @@ pub fn load_bytes(bytes: &[u8], source_path: &Path) -> Result<Vec<LoadedShader>,
 
     // Case 1: Direct DXBC or VSH1 cache wrapper ("VSH1" + u32 ver + u32 size + "DXBC...")
     if bytes.starts_with(b"DXBC") {
-        return parse_dxbc_slice(bytes, 0, source_path, &file_stem);
+        return parse_dxbc_slice(bytes, 0, source_path, &file_stem, false);
     }
-    if bytes.starts_with(b"VSH1") && bytes.len() > 16 {
-        if let Some(pos) = bytes.get(..64).and_then(|h| h.windows(4).position(|w| w == b"DXBC")) {
-            return parse_dxbc_slice(&bytes[pos..], pos, source_path, &file_stem);
-        }
+    if bytes.starts_with(b"VSH1")
+        && bytes.len() > 16
+        && let Some(pos) = bytes
+            .get(..64)
+            .and_then(|h| h.windows(4).position(|w| w == b"DXBC"))
+    {
+        return parse_dxbc_slice(&bytes[pos..], pos, source_path, &file_stem, true);
     }
 
     // Case 2: PE/EXE/DLL (e.g. XboxBvhBuilder.dll) or container bundle with embedded DXBC chunks
     let mut embedded = Vec::new();
     let mut i = 0usize;
     while i + 0x20 <= bytes.len() {
-        if &bytes[i..i + 4] == b"DXBC" {
-            if let Ok(total) = u32_at(bytes, i + 0x18).map(|v| v as usize) {
-                if total >= 0x20 && i + total <= bytes.len() {
-                    if let Ok(mut list) = parse_dxbc_slice(
-                        &bytes[i..i + total],
-                        i,
-                        source_path,
-                        &format!("{file_stem}@{i:#x}"),
-                    ) {
-                        embedded.append(&mut list);
-                        i += total;
-                        continue;
-                    }
-                }
-            }
+        if &bytes[i..i + 4] == b"DXBC"
+            && let Ok(total) = u32_at(bytes, i + 0x18).map(|v| v as usize)
+            && total >= 0x20
+            && i + total <= bytes.len()
+            && let Ok(mut list) = parse_dxbc_slice(
+                &bytes[i..i + total],
+                i,
+                source_path,
+                &format!("{file_stem}@{i:#x}"),
+                false,
+            )
+        {
+            embedded.append(&mut list);
+            i += total;
+            continue;
         }
         i += 1;
     }
@@ -111,6 +131,7 @@ pub fn load_bytes(bytes: &[u8], source_path: &Path) -> Result<Vec<LoadedShader>,
             cs_threads: None,
             user_sgprs: None,
             is_spilled_user_data: false,
+            xbox_facts: XboxContainerFacts::default(),
             native: None,
             raw_code: bytes.to_vec(),
         }]);
@@ -124,13 +145,15 @@ fn parse_dxbc_slice(
     container_offset: usize,
     source_path: &Path,
     base_label: &str,
+    is_vsh1_wrapper: bool,
 ) -> Result<Vec<LoadedShader>, ShaderError> {
     let container = Container::parse(slice)?;
     let meta = DxbcMetadata::parse(&container);
-    let native_part = container
-        .native_part()
-        .ok_or(ShaderError::Malformed("container has no DXIL/ACCC program part"))?;
+    let native_part = container.native_part().ok_or(ShaderError::Malformed(
+        "container has no DXIL/ACCC program part",
+    ))?;
     let dxil = DxilProgram::parse(native_part.data)?;
+    let xbox_facts = collect_xbox_facts(&container, is_vsh1_wrapper);
     let progs = native_programs(native_part.data)?;
     if progs.is_empty() {
         let stage = match dxil.kind {
@@ -169,6 +192,7 @@ fn parse_dxbc_slice(
             cs_threads: None,
             user_sgprs: None,
             is_spilled_user_data: false,
+            xbox_facts: xbox_facts.clone(),
             native: None,
             raw_code: dxil.bitcode.to_vec(),
         }]);
@@ -226,11 +250,44 @@ fn parse_dxbc_slice(
             cs_threads,
             user_sgprs,
             is_spilled_user_data: is_spilled,
+            xbox_facts: xbox_facts.clone(),
             raw_code,
             native: Some(np),
         });
     }
     Ok(out)
+}
+
+fn collect_xbox_facts(container: &Container<'_>, is_vsh1_wrapper: bool) -> XboxContainerFacts {
+    let mut facts = XboxContainerFacts {
+        is_vsh1_wrapper,
+        ..Default::default()
+    };
+    if let Some(part) = container
+        .part(FourCC::DXIL)
+        .or_else(|| container.part(FourCC::ACCC))
+        && let Ok(dxil) = DxilProgram::parse(part.data)
+    {
+        let extras = dxil.xbox_extras();
+        facts.has_xdat = extras.xdat;
+        facts.has_xbop = extras.xbop;
+        if extras.xdat && part.data.len() >= 0x20 && &part.data[0x18..0x1C] == b"XDAT" {
+            let count = u32_at(part.data, 0x1C).unwrap_or(0).min(64) as usize;
+            for idx in 0..count {
+                let at = 0x24 + idx * 12;
+                if at + 12 > part.data.len() {
+                    break;
+                }
+                facts.xdat_entries.push(XdatRawEntry {
+                    index: idx,
+                    kind: u32_at(part.data, at).unwrap_or(0),
+                    offset: u32_at(part.data, at + 4).unwrap_or(0),
+                    size: u32_at(part.data, at + 8).unwrap_or(0),
+                });
+            }
+        }
+    }
+    facts
 }
 
 fn is_spilled_cs(np: &NativeProgram) -> bool {

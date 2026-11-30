@@ -9,8 +9,8 @@
 //! 0x14  bitcode size u32
 //! ```
 
-use crate::error::ShaderError;
 use super::dxbc::u32_at;
+use crate::error::ShaderError;
 
 const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
 #[cfg(test)]
