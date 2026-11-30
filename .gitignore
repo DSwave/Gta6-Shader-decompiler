@@ -1,0 +1,6 @@
+/target
+*.hlsl
+*.dot
+*.json
+*.md
+!README.md
