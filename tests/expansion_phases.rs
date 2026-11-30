@@ -402,3 +402,25 @@ fn phase9_non_rdna2_plugin_system_executes_independently() {
         .unwrap();
     assert!(csv.contains("semantic_hash,total_insts"));
 }
+
+#[test]
+fn container_compatibility_rejects_rpf_and_mz_archives_explicitly() {
+    use gtavi_shader_decompiler::load_bytes;
+    let rpf = b"9FPR\x40\x86\x00\x00\x20\x86\x00\x00\xa0\x00\x00\x00";
+    let err_rpf = load_bytes(rpf, Path::new("shaders.rpf"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_rpf.contains("RAGE archive"),
+        "unexpected RPF error: {err_rpf}"
+    );
+
+    let mz = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00";
+    let err_mz = load_bytes(mz, Path::new("scarlett.exe"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_mz.contains("PE binary"),
+        "unexpected MZ error: {err_mz}"
+    );
+}

@@ -113,28 +113,62 @@ pub fn load_bytes(bytes: &[u8], source_path: &Path) -> Result<Vec<LoadedShader>,
         return Ok(embedded);
     }
 
-    // Case 3: Raw GFX10 machine code stream (must be multiple of 4 bytes)
-    if bytes.len() >= 4 && bytes.len().is_multiple_of(4) {
-        return Ok(vec![LoadedShader {
-            id: format!("{file_stem}@raw"),
-            display_name: file_stem,
-            source_path: source_path.to_path_buf(),
-            container_offset: 0,
-            program_index: 0,
-            backend: ShaderBackend::NativeRdna2,
-            metadata: DxbcMetadata::default(),
-            stage: HwStage::Cs,
-            wave64: false,
-            vgprs: 64,
-            sgprs: 32,
-            lds_bytes: 0,
-            cs_threads: None,
-            user_sgprs: None,
-            is_spilled_user_data: false,
-            xbox_facts: XboxContainerFacts::default(),
-            native: None,
-            raw_code: bytes.to_vec(),
-        }]);
+    // Reject known non-shader / packed game archive & PE formats instead of misclassifying as raw RDNA2
+    if bytes.starts_with(b"9FPR")
+        || bytes.starts_with(b"RPF6")
+        || bytes.starts_with(b"RPF7")
+        || bytes.starts_with(b"RPF8")
+    {
+        return Err(ShaderError::Malformed(
+            "RAGE archive (.rpf / 9FPR): encrypted/packed game archive; extract decrypted shader blobs first",
+        ));
+    }
+    if bytes.starts_with(b"MZ") {
+        return Err(ShaderError::Malformed(
+            "PE binary contains no valid extractable DXBC, FSPX, or XDAT shader containers",
+        ));
+    }
+    if bytes.starts_with(b"PK") || bytes.starts_with(b"\x7fELF") {
+        return Err(ShaderError::NotDxbc);
+    }
+
+    // Case 3: Raw GFX10 machine code stream (must be multiple of 4 bytes and plausible RDNA2 stream)
+    if bytes.len() >= 4 && bytes.len() <= 2 * 1024 * 1024 && bytes.len().is_multiple_of(4) {
+        let is_raw_ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "rdna2" | "gfx10" | "isa" | "sp3"
+                )
+            });
+        let valid_stream = crate::isa::decode(bytes).is_ok_and(|insts| {
+            !insts.is_empty()
+                && (is_raw_ext || insts.last().is_some_and(|i| i.name() == Some("s_endpgm")))
+        });
+        if is_raw_ext || valid_stream {
+            return Ok(vec![LoadedShader {
+                id: format!("{file_stem}@raw"),
+                display_name: file_stem,
+                source_path: source_path.to_path_buf(),
+                container_offset: 0,
+                program_index: 0,
+                backend: ShaderBackend::NativeRdna2,
+                metadata: DxbcMetadata::default(),
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 64,
+                sgprs: 32,
+                lds_bytes: 0,
+                cs_threads: None,
+                user_sgprs: None,
+                is_spilled_user_data: false,
+                xbox_facts: XboxContainerFacts::default(),
+                native: None,
+                raw_code: bytes.to_vec(),
+            }]);
+        }
     }
 
     Err(ShaderError::NotDxbc)
@@ -152,10 +186,10 @@ fn parse_dxbc_slice(
     let native_part = container.native_part().ok_or(ShaderError::Malformed(
         "container has no DXIL/ACCC program part",
     ))?;
-    let dxil = DxilProgram::parse(native_part.data)?;
     let xbox_facts = collect_xbox_facts(&container, is_vsh1_wrapper);
     let progs = native_programs(native_part.data)?;
     if progs.is_empty() {
+        let dxil = DxilProgram::parse(native_part.data)?;
         let stage = match dxil.kind {
             ShaderKind::Pixel => HwStage::Ps,
             ShaderKind::Vertex => HwStage::Vs,
@@ -266,12 +300,14 @@ fn collect_xbox_facts(container: &Container<'_>, is_vsh1_wrapper: bool) -> XboxC
     if let Some(part) = container
         .part(FourCC::DXIL)
         .or_else(|| container.part(FourCC::ACCC))
-        && let Ok(dxil) = DxilProgram::parse(part.data)
     {
-        let extras = dxil.xbox_extras();
-        facts.has_xdat = extras.xdat;
-        facts.has_xbop = extras.xbop;
-        if extras.xdat && part.data.len() >= 0x20 && &part.data[0x18..0x1C] == b"XDAT" {
+        if let Ok(dxil) = DxilProgram::parse(part.data) {
+            let extras = dxil.xbox_extras();
+            facts.has_xdat = extras.xdat;
+            facts.has_xbop = extras.xbop;
+        }
+        if part.data.len() >= 0x20 && &part.data[0x18..0x1C] == b"XDAT" {
+            facts.has_xdat = true;
             let count = u32_at(part.data, 0x1C).unwrap_or(0).min(64) as usize;
             for idx in 0..count {
                 let at = 0x24 + idx * 12;
@@ -285,6 +321,9 @@ fn collect_xbox_facts(container: &Container<'_>, is_vsh1_wrapper: bool) -> XboxC
                     size: u32_at(part.data, at + 8).unwrap_or(0),
                 });
             }
+        }
+        if !facts.has_xbop && part.data.windows(4).any(|w| w == b"xbop") {
+            facts.has_xbop = true;
         }
     }
     facts
