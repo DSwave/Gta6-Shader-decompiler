@@ -123,7 +123,7 @@ pub fn launch_gui(initial_path: Option<&Path>) -> Result<(), String> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("GTA VI ShaderLab — Reverse-Engineering Workbench")
+            .with_title("GTA VI ShaderLab")
             .with_inner_size([1540.0, 940.0]),
         ..Default::default()
     };
