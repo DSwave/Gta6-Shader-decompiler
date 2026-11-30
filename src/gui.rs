@@ -23,15 +23,29 @@ use gtavi_shader_decompiler::export::build_export_package;
 use gtavi_shader_decompiler::isa::coverage::describe_instruction;
 use gtavi_shader_decompiler::pipeline::DecompiledShader;
 
+use crate::gui_panels::{
+    WorkbenchLayout, WorkbenchState, draw_assembler_workspace, draw_database_and_plugins_workspace,
+    draw_debugger_workspace, draw_memory_workspace, draw_perf_workspace,
+    draw_shader_diff_workspace, draw_symbolic_workspace, draw_wavefront_and_replay, load_layout,
+    save_layout,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
     Split,
     Hlsl,
     Cfg,
+    Debugger,
+    Wavefront,
+    Symbolic,
+    Compare,
+    Assembler,
+    Memory,
+    Perf,
+    DatabasePlugins,
     RayTracingXbox,
     ResourcesDeps,
     BackendsValidation,
-    Compare,
     BatchDashboard,
 }
 
@@ -89,6 +103,8 @@ pub struct ShaderLabApp {
     bg_rx: Option<mpsc::Receiver<BgMessage>>,
     bg_ctrl: Option<Arc<AuditControl>>,
     bg_progress: Option<(usize, usize)>,
+    layout: WorkbenchLayout,
+    ws: WorkbenchState,
 }
 
 pub fn launch_gui(initial_path: Option<&Path>) -> Result<(), String> {
@@ -118,6 +134,8 @@ pub fn launch_gui(initial_path: Option<&Path>) -> Result<(), String> {
         bg_rx: None,
         bg_ctrl: None,
         bg_progress: None,
+        layout: load_layout(),
+        ws: WorkbenchState::default(),
     };
     app.select_index(0);
 
@@ -347,6 +365,7 @@ impl ShaderLabApp {
                         dec.analysis.loop_count,
                         &dec.analysis.semantic_hash[..8.min(dec.analysis.semantic_hash.len())]
                     );
+                    self.ws.reset_for_shader(&dec);
                     self.active = Some(dec);
                     self.last_error = None;
                 }
@@ -401,8 +420,52 @@ impl eframe::App for ShaderLabApp {
             ctx.request_repaint();
         }
 
+        // Global reverse-engineering keyboard shortcuts
+        ctx.input(|inp| {
+            if inp.key_pressed(egui::Key::F5)
+                && let Some(ref mut dbg) = self.ws.debugger
+            {
+                let _ = dbg.run_until_break();
+            }
+            if inp.key_pressed(egui::Key::F10)
+                && let Some(ref mut dbg) = self.ws.debugger
+            {
+                if inp.modifiers.shift {
+                    dbg.step_back();
+                } else {
+                    let _ = dbg.step_forward();
+                }
+            }
+            if inp.key_pressed(egui::Key::F9)
+                && let (Some(off), Some(dbg)) = (self.selected_offset, self.ws.debugger.as_mut())
+            {
+                dbg.toggle_address_breakpoint(off);
+            }
+            if inp.modifiers.ctrl {
+                if inp.key_pressed(egui::Key::Num1) {
+                    self.tab = ViewTab::Split;
+                } else if inp.key_pressed(egui::Key::Num2) {
+                    self.tab = ViewTab::Debugger;
+                } else if inp.key_pressed(egui::Key::Num3) {
+                    self.tab = ViewTab::Wavefront;
+                } else if inp.key_pressed(egui::Key::Num4) {
+                    self.tab = ViewTab::Symbolic;
+                } else if inp.key_pressed(egui::Key::Num5) {
+                    self.tab = ViewTab::Compare;
+                } else if inp.key_pressed(egui::Key::Num6) {
+                    self.tab = ViewTab::Assembler;
+                } else if inp.key_pressed(egui::Key::Num7) {
+                    self.tab = ViewTab::Memory;
+                } else if inp.key_pressed(egui::Key::Num8) {
+                    self.tab = ViewTab::Perf;
+                } else if inp.key_pressed(egui::Key::Num9) {
+                    self.tab = ViewTab::DatabasePlugins;
+                }
+            }
+        });
+
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("GTA VI ShaderLab")
                         .size(16.0)
@@ -472,6 +535,22 @@ impl eframe::App for ShaderLabApp {
                         self.status = format!("Exported HLSL -> {}", p.display());
                     }
                 }
+
+                ui.separator();
+                if ui
+                    .selectable_label(self.layout.show_explorer, "Explorer Dock")
+                    .clicked()
+                {
+                    self.layout.show_explorer = !self.layout.show_explorer;
+                    save_layout(&self.layout);
+                }
+                if ui
+                    .selectable_label(self.layout.show_inspector_dock, "Inspector Dock")
+                    .clicked()
+                {
+                    self.layout.show_inspector_dock = !self.layout.show_inspector_dock;
+                    save_layout(&self.layout);
+                }
             });
         });
 
@@ -481,116 +560,207 @@ impl eframe::App for ShaderLabApp {
             });
         });
 
-        egui::SidePanel::left("explorer")
-            .default_width(290.0)
-            .show(ctx, |ui| {
-                ui.heading(format!("Explorer ({})", self.entries.len()));
-                ui.horizontal(|ui| {
-                    ui.label("Filter:");
-                    ui.text_edit_singleline(&mut self.search);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.filter, FilterMode::All, "All");
-                    ui.selectable_value(&mut self.filter, FilterMode::RayTracing, "RT/BVH");
-                    ui.selectable_value(&mut self.filter, FilterMode::Spilled, "Spilled");
-                    ui.selectable_value(&mut self.filter, FilterMode::Wave64Hazard, "Wave64");
-                    ui.selectable_value(&mut self.filter, FilterMode::Barriers, "Sync");
-                    ui.selectable_value(&mut self.filter, FilterMode::Dxil, "DXIL");
-                    ui.selectable_value(&mut self.filter, FilterMode::Issues, "UnknownOps");
-                });
-                ui.separator();
+        if self.layout.show_explorer {
+            egui::SidePanel::left("explorer")
+                .default_width(self.layout.explorer_width)
+                .show(ctx, |ui| {
+                    ui.heading(format!("Explorer ({})", self.entries.len()));
+                    ui.horizontal(|ui| {
+                        ui.label("Filter:");
+                        ui.text_edit_singleline(&mut self.search);
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.filter, FilterMode::All, "All");
+                        ui.selectable_value(&mut self.filter, FilterMode::RayTracing, "RT/BVH");
+                        ui.selectable_value(&mut self.filter, FilterMode::Spilled, "Spilled");
+                        ui.selectable_value(&mut self.filter, FilterMode::Wave64Hazard, "Wave64");
+                        ui.selectable_value(&mut self.filter, FilterMode::Barriers, "Sync");
+                        ui.selectable_value(&mut self.filter, FilterMode::Dxil, "DXIL");
+                        ui.selectable_value(&mut self.filter, FilterMode::Issues, "UnknownOps");
+                    });
+                    ui.separator();
 
-                let q = self.search.to_ascii_lowercase();
-                let mut pick = None;
-                let mut pick_cmp = None;
-                ScrollArea::vertical().show(ui, |ui| {
-                    for (idx, ent) in self.entries.iter().enumerate() {
-                        let pass = match self.filter {
-                            FilterMode::All => true,
-                            FilterMode::RayTracing => ent.bvh_ops > 0,
-                            FilterMode::Spilled => ent.loaded.is_spilled_user_data,
-                            FilterMode::Wave64Hazard => ent.wave64_hazards > 0,
-                            FilterMode::Barriers => ent.barriers > 0,
-                            FilterMode::Dxil => {
-                                matches!(ent.loaded.backend, ShaderBackend::DxilBitcode { .. })
+                    let q = self.search.to_ascii_lowercase();
+                    let mut pick = None;
+                    let mut pick_cmp = None;
+                    ScrollArea::vertical().show(ui, |ui| {
+                        for (idx, ent) in self.entries.iter().enumerate() {
+                            let pass = match self.filter {
+                                FilterMode::All => true,
+                                FilterMode::RayTracing => ent.bvh_ops > 0,
+                                FilterMode::Spilled => ent.loaded.is_spilled_user_data,
+                                FilterMode::Wave64Hazard => ent.wave64_hazards > 0,
+                                FilterMode::Barriers => ent.barriers > 0,
+                                FilterMode::Dxil => {
+                                    matches!(ent.loaded.backend, ShaderBackend::DxilBitcode { .. })
+                                }
+                                FilterMode::Issues => ent.unknown_ops > 0,
+                            };
+                            if !pass {
+                                continue;
                             }
-                            FilterMode::Issues => ent.unknown_ops > 0,
-                        };
-                        if !pass {
-                            continue;
-                        }
-                        if !q.is_empty()
-                            && !ent.loaded.display_name.to_ascii_lowercase().contains(&q)
-                            && !stage_short(ent.loaded.stage)
-                                .to_ascii_lowercase()
-                                .contains(&q)
-                        {
-                            continue;
-                        }
-                        let is_sel = idx == self.selected;
-                        let tag = if ent.bvh_ops > 0 {
-                            " [RT]"
-                        } else if ent.unknown_ops > 0 {
-                            " [UNK]"
-                        } else if ent.loaded.is_spilled_user_data {
-                            " [SPILLED]"
-                        } else {
-                            ""
-                        };
-                        let resp = ui.selectable_label(
-                            is_sel,
-                            format!(
-                                "[{}] {}{}\n  {} ops | VGPR {} | Wave{}",
-                                stage_short(ent.loaded.stage),
-                                ent.loaded.display_name,
-                                tag,
-                                ent.summary_insts,
-                                ent.loaded.vgprs,
-                                if ent.loaded.wave64 { 64 } else { 32 }
-                            ),
-                        );
-                        if resp.clicked() {
-                            if ui.input(|i| i.modifiers.ctrl) {
-                                pick_cmp = Some(idx);
+                            if !q.is_empty()
+                                && !ent.loaded.display_name.to_ascii_lowercase().contains(&q)
+                                && !stage_short(ent.loaded.stage)
+                                    .to_ascii_lowercase()
+                                    .contains(&q)
+                            {
+                                continue;
+                            }
+                            let is_sel = idx == self.selected;
+                            let tag = if ent.bvh_ops > 0 {
+                                " [RT]"
+                            } else if ent.unknown_ops > 0 {
+                                " [UNK]"
+                            } else if ent.loaded.is_spilled_user_data {
+                                " [SPILLED]"
                             } else {
-                                pick = Some(idx);
+                                ""
+                            };
+                            let resp = ui.selectable_label(
+                                is_sel,
+                                format!(
+                                    "[{}] {}{}\n  {} ops | VGPR {} | Wave{}",
+                                    stage_short(ent.loaded.stage),
+                                    ent.loaded.display_name,
+                                    tag,
+                                    ent.summary_insts,
+                                    ent.loaded.vgprs,
+                                    if ent.loaded.wave64 { 64 } else { 32 }
+                                ),
+                            );
+                            if resp.clicked() {
+                                if ui.input(|i| i.modifiers.ctrl) {
+                                    pick_cmp = Some(idx);
+                                } else {
+                                    pick = Some(idx);
+                                }
                             }
                         }
+                    });
+                    if let Some(i) = pick {
+                        self.select_index(i);
+                    }
+                    if let Some(c) = pick_cmp
+                        && let Some(ent) = self.entries.get(c)
+                    {
+                        self.compare_idx = Some(c);
+                        self.compare_active =
+                            DecompiledShader::from_loaded(ent.loaded.clone()).ok();
+                        self.tab = ViewTab::Compare;
                     }
                 });
-                if let Some(i) = pick {
-                    self.select_index(i);
-                }
-                if let Some(c) = pick_cmp
-                    && let Some(ent) = self.entries.get(c)
-                {
-                    self.compare_idx = Some(c);
-                    self.compare_active = DecompiledShader::from_loaded(ent.loaded.clone()).ok();
-                    self.tab = ViewTab::Compare;
-                }
-            });
+        }
+
+        if self.layout.show_inspector_dock {
+            egui::SidePanel::right("quick_inspector")
+                .default_width(self.layout.inspector_width)
+                .show(ctx, |ui| {
+                    ui.heading("Quick Dock Inspector");
+                    if let (Some(off), Some(dec)) = (self.selected_offset, self.active.as_ref())
+                        && let Some(inst) = dec.instructions.iter().find(|i| i.offset == off)
+                    {
+                        let sem = describe_instruction(inst);
+                        ui.monospace(format!(
+                            "@{:#06x}  {}\nEnc={:?} Cat={}\nHLSL={:?} DXIL={:?}\n{}",
+                            off,
+                            sem.mnemonic,
+                            inst.encoding,
+                            sem.category,
+                            sem.hlsl_support,
+                            sem.dxil_support,
+                            sem.summary
+                        ));
+                        ui.separator();
+                    }
+                    if let Some(ref dbg) = self.ws.debugger {
+                        ui.label(format!(
+                            "Sim Step {} | PC={:#06x}",
+                            dbg.interp.state.steps, dbg.interp.state.pc_offset
+                        ));
+                        ui.monospace(format!(
+                            "EXEC={:#x} VCC={:#x} SCC={}",
+                            dbg.interp.state.exec, dbg.interp.state.vcc, dbg.interp.state.scc
+                        ));
+                        for v in 0..8u8 {
+                            let val = dbg.interp.state.read_vgpr(v, 0).unwrap_or(0);
+                            ui.monospace(format!(
+                                "  v{v}[0]={val:#010x} ({:.3})",
+                                f32::from_bits(val)
+                            ));
+                        }
+                    } else {
+                        ui.label("Select an instruction or launch Debugger (F5/F10).");
+                    }
+                });
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(ref err) = self.last_error {
                 ui.colored_label(Color32::LIGHT_RED, err);
             }
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.tab, ViewTab::Split, "1 Disasm|IR|HLSL");
+                ui.selectable_value(&mut self.tab, ViewTab::Debugger, "2 Debugger");
+                ui.selectable_value(&mut self.tab, ViewTab::Wavefront, "3 Wavefront & Replay");
+                ui.selectable_value(&mut self.tab, ViewTab::Symbolic, "4 Symbolic & SMT");
+                ui.selectable_value(&mut self.tab, ViewTab::Compare, "5 Compare");
+                ui.selectable_value(&mut self.tab, ViewTab::Assembler, "6 Assembler");
+                ui.selectable_value(&mut self.tab, ViewTab::Memory, "7 Memory");
+                ui.selectable_value(&mut self.tab, ViewTab::Perf, "8 Perf Profiler");
+                ui.selectable_value(&mut self.tab, ViewTab::DatabasePlugins, "9 DB & Plugins");
+                ui.selectable_value(&mut self.tab, ViewTab::Hlsl, "HLSL");
+                ui.selectable_value(&mut self.tab, ViewTab::Cfg, "CFG");
+                ui.selectable_value(&mut self.tab, ViewTab::RayTracingXbox, "RT & Xbox");
+                ui.selectable_value(&mut self.tab, ViewTab::ResourcesDeps, "Resources");
+                ui.selectable_value(&mut self.tab, ViewTab::BackendsValidation, "Backends");
+                ui.selectable_value(&mut self.tab, ViewTab::BatchDashboard, "Dashboard");
+            });
+            ui.separator();
+
+            if self.tab == ViewTab::Assembler {
+                if let Some(new_bytes) = draw_assembler_workspace(ui, &mut self.ws, self.active.as_ref()) {
+                    let assembled_entry = make_entry(LoadedShader {
+                        id: "assembled-custom".into(),
+                        display_name: "Assembled_Custom.rdna2".into(),
+                        source_path: PathBuf::from("<assembled>/custom.rdna2"),
+                        container_offset: 0,
+                        program_index: 0,
+                        backend: ShaderBackend::NativeRdna2,
+                        metadata: DxbcMetadata::default(),
+                        stage: HwStage::Cs,
+                        wave64: false,
+                        vgprs: 32,
+                        sgprs: 16,
+                        lds_bytes: 0,
+                        cs_threads: Some([64, 1, 1]),
+                        user_sgprs: Some(2),
+                        is_spilled_user_data: false,
+                        xbox_facts: XboxContainerFacts::default(),
+                        native: None,
+                        raw_code: new_bytes,
+                    });
+                    self.entries.insert(0, assembled_entry);
+                    self.select_index(0);
+                    self.tab = ViewTab::Split;
+                }
+                return;
+            }
+            if self.tab == ViewTab::DatabasePlugins {
+                draw_database_and_plugins_workspace(ui, &mut self.ws, self.active.as_ref());
+                return;
+            }
+            if self.tab == ViewTab::Memory {
+                draw_memory_workspace(ui, &mut self.ws);
+                return;
+            }
+
             let Some(ref dec) = self.active else {
-                ui.label("Select a shader in Explorer.");
+                ui.label("Select a shader in Explorer or use Assembler / DB tabs.");
                 return;
             };
 
             draw_summary_strip(ui, dec);
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.tab, ViewTab::Split, "Disasm | IR | HLSL");
-                ui.selectable_value(&mut self.tab, ViewTab::Hlsl, "HLSL View");
-                ui.selectable_value(&mut self.tab, ViewTab::Cfg, "Interactive CFG");
-                ui.selectable_value(&mut self.tab, ViewTab::RayTracingXbox, "Ray-Tracing & Xbox ABI");
-                ui.selectable_value(&mut self.tab, ViewTab::ResourcesDeps, "Resources, Deps & Docs");
-                ui.selectable_value(&mut self.tab, ViewTab::BackendsValidation, "Backends & Validation");
-                ui.selectable_value(&mut self.tab, ViewTab::Compare, "Compare (Ctrl+Click)");
-                ui.selectable_value(&mut self.tab, ViewTab::BatchDashboard, "Batch Dashboard");
-            });
             ui.separator();
 
             match self.tab {
@@ -604,11 +774,16 @@ impl eframe::App for ShaderLabApp {
                     draw_hlsl_with_sync(ui, hlsl, sel);
                 }
                 ViewTab::Cfg => self.draw_interactive_cfg(ui),
+                ViewTab::Debugger => draw_debugger_workspace(ui, &mut self.ws, dec),
+                ViewTab::Wavefront => draw_wavefront_and_replay(ui, &mut self.ws, dec),
+                ViewTab::Symbolic => draw_symbolic_workspace(ui, &mut self.ws, dec),
+                ViewTab::Compare => draw_shader_diff_workspace(ui, dec, self.compare_active.as_ref(), self.hlsl_mode),
+                ViewTab::Perf => draw_perf_workspace(ui, &mut self.ws, dec),
                 ViewTab::RayTracingXbox => draw_rt_and_xbox(ui, dec),
                 ViewTab::ResourcesDeps => draw_resources_and_docs(ui, dec, self.selected_offset),
                 ViewTab::BackendsValidation => draw_backends_and_validation(ui, dec),
-                ViewTab::Compare => draw_compare_view(ui, dec, self.compare_active.as_ref(), self.hlsl_mode),
                 ViewTab::BatchDashboard => draw_batch_dashboard(ui, self.batch_audit.as_ref()),
+                ViewTab::Assembler | ViewTab::DatabasePlugins | ViewTab::Memory => {}
             }
         });
     }
@@ -1015,38 +1190,6 @@ fn draw_backends_and_validation(ui: &mut egui::Ui, dec: &DecompiledShader) {
             "Detected tools: dxc={:?}, spirv-val={:?}",
             dec.backend_report.dxc_path, dec.backend_report.spirv_val_path
         ));
-    });
-}
-
-fn draw_compare_view(
-    ui: &mut egui::Ui,
-    a: &DecompiledShader,
-    b_opt: Option<&DecompiledShader>,
-    mode: DecompileMode,
-) {
-    let Some(b) = b_opt else {
-        ui.label("Ctrl+Click any second shader in the Explorer sidebar to compare side-by-side.");
-        return;
-    };
-    ui.monospace(format!(
-        "A: {} ({} insts, VGPR {}, Wave{}, hash {})  vs  B: {} ({} insts, VGPR {}, Wave{}, hash {})",
-        a.loaded.display_name,
-        a.analysis.total_instructions,
-        a.loaded.vgprs,
-        if a.loaded.wave64 { 64 } else { 32 },
-        &a.analysis.semantic_hash[..8],
-        b.loaded.display_name,
-        b.analysis.total_instructions,
-        b.loaded.vgprs,
-        if b.loaded.wave64 { 64 } else { 32 },
-        &b.analysis.semantic_hash[..8],
-    ));
-    ui.separator();
-    ui.columns(2, |cols| {
-        cols[0].heading(&a.loaded.display_name);
-        draw_hlsl_with_sync(&mut cols[0], a.hlsl_for(mode), None);
-        cols[1].heading(&b.loaded.display_name);
-        draw_hlsl_with_sync(&mut cols[1], b.hlsl_for(mode), None);
     });
 }
 

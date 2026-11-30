@@ -25,7 +25,7 @@
 // Each table is sorted by opcode. VOP3 holds only VOP3-only opcodes; VOP3
 // encodings of VOPC/VOP2/VOP1 ops (0x000-0x13f, 0x180-0x1ff) use those tables.
 
-pub(super) const SOP2: &[(u16, &str)] = &[
+pub(crate) const SOP2: &[(u16, &str)] = &[
     (0x000, "s_add_u32"),
     (0x001, "s_sub_u32"),
     (0x002, "s_add_i32"),
@@ -79,7 +79,7 @@ pub(super) const SOP2: &[(u16, &str)] = &[
     (0x036, "s_mul_hi_i32"),
 ];
 
-pub(super) const SOPK: &[(u16, &str)] = &[
+pub(crate) const SOPK: &[(u16, &str)] = &[
     (0x000, "s_movk_i32"),
     (0x001, "s_version"),
     (0x002, "s_cmovk_i32"),
@@ -109,7 +109,7 @@ pub(super) const SOPK: &[(u16, &str)] = &[
     (0x01c, "s_subvector_loop_end"),
 ];
 
-pub(super) const SOP1: &[(u16, &str)] = &[
+pub(crate) const SOP1: &[(u16, &str)] = &[
     (0x003, "s_mov_b32"),
     (0x004, "s_mov_b64"),
     (0x005, "s_cmov_b32"),
@@ -178,7 +178,7 @@ pub(super) const SOP1: &[(u16, &str)] = &[
     (0x049, "s_movrelsd_2_b32"),
 ];
 
-pub(super) const SOPC: &[(u16, &str)] = &[
+pub(crate) const SOPC: &[(u16, &str)] = &[
     (0x000, "s_cmp_eq_i32"),
     (0x001, "s_cmp_lg_i32"),
     (0x002, "s_cmp_gt_i32"),
@@ -199,7 +199,7 @@ pub(super) const SOPC: &[(u16, &str)] = &[
     (0x013, "s_cmp_lg_u64"),
 ];
 
-pub(super) const SOPP: &[(u16, &str)] = &[
+pub(crate) const SOPP: &[(u16, &str)] = &[
     (0x000, "s_nop"),
     (0x001, "s_endpgm"),
     (0x002, "s_branch"),
@@ -326,7 +326,7 @@ pub(super) const SMEM: &[(u16, &str)] = &[
     (0x0ac, "s_atomic_dec_x2"),
 ];
 
-pub(super) const VOP2: &[(u16, &str)] = &[
+pub(crate) const VOP2: &[(u16, &str)] = &[
     (0x001, "v_cndmask_b32"),
     (0x002, "v_dot2c_f32_f16"),
     (0x003, "v_add_f32"),
@@ -379,7 +379,7 @@ pub(super) const VOP2: &[(u16, &str)] = &[
     (0x03c, "v_pk_fmac_f16"),
 ];
 
-pub(super) const VOP1: &[(u16, &str)] = &[
+pub(crate) const VOP1: &[(u16, &str)] = &[
     (0x000, "v_nop"),
     (0x001, "v_mov_b32"),
     (0x002, "v_readfirstlane_b32"),
@@ -463,7 +463,7 @@ pub(super) const VOP1: &[(u16, &str)] = &[
     (0x068, "v_swaprel_b32"),
 ];
 
-pub(super) const VOPC: &[(u16, &str)] = &[
+pub(crate) const VOPC: &[(u16, &str)] = &[
     (0x000, "v_cmp_f_f32"),
     (0x001, "v_cmp_lt_f32"),
     (0x002, "v_cmp_eq_f32"),
@@ -656,7 +656,7 @@ pub(super) const VOPC: &[(u16, &str)] = &[
     (0x0ff, "v_cmpx_tru_f16"),
 ];
 
-pub(super) const VOP3: &[(u16, &str)] = &[
+pub(crate) const VOP3: &[(u16, &str)] = &[
     (0x140, "v_mad_legacy_f32"),
     (0x141, "v_mad_f32"),
     (0x142, "v_mad_i32_i24"),

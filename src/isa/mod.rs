@@ -15,12 +15,12 @@
 //! ```
 
 pub mod coverage;
-mod fields;
-mod opcodes;
+pub mod fields;
+pub(crate) mod opcodes;
 mod sp3;
 
 #[allow(unused_imports)]
-pub use fields::{Cache, Fields, NULL, Operand};
+pub use fields::{Cache, Fields, NULL, Operand, Valu};
 
 use std::collections::BTreeMap;
 

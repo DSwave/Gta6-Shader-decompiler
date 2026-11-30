@@ -3,16 +3,25 @@
 //! can embed shader decoding, SSA lifting, HLSL decompilation, auditing, and validation.
 
 pub mod analysis;
+pub mod asm;
 pub mod audit;
 pub mod backend;
 pub mod container;
+pub mod db;
+pub mod debugger;
 pub mod decompiler;
+pub mod diff;
 pub mod error;
 pub mod export;
+pub mod interp;
 pub mod ir;
 pub mod isa;
+pub mod perf;
 pub mod pipeline;
+pub mod plugin;
 pub mod raytracing;
+pub mod replay;
+pub mod symbolic;
 pub mod validation;
 pub mod xbox;
 

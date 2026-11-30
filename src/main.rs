@@ -1,15 +1,24 @@
 mod gui;
+mod gui_panels;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use gtavi_shader_decompiler::asm::assemble;
 use gtavi_shader_decompiler::audit::{compare_audits, format_markdown, run_audit_with_options};
 use gtavi_shader_decompiler::container::{load_file, stage_short};
+use gtavi_shader_decompiler::db::{ResearchDatabase, default_db_path};
 use gtavi_shader_decompiler::decompiler::DecompileMode;
+use gtavi_shader_decompiler::diff::diff_shaders;
 use gtavi_shader_decompiler::export::build_export_package;
+use gtavi_shader_decompiler::interp::{InterpConfig, Interpreter, WaveWidth};
+use gtavi_shader_decompiler::perf::{GpuArchProfile, analyze_performance};
 use gtavi_shader_decompiler::pipeline::DecompiledShader;
+use gtavi_shader_decompiler::plugin::PluginRegistry;
+use gtavi_shader_decompiler::replay::{ShaderCaptureBundle, ToleranceConfig, replay_capture};
+use gtavi_shader_decompiler::symbolic::{SymbolicConfig, explore_symbolic};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliMode {
@@ -124,6 +133,62 @@ enum Cmd {
         baseline_json: PathBuf,
         target_json: PathBuf,
     },
+    /// Execute a shader in software via the RDNA2 instruction interpreter
+    Sim {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long, default_value_t = 10000)]
+        max_steps: usize,
+    },
+    /// Run bounded symbolic exploration & constant-output detection on SSA IR
+    Symbolic {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long, default_value_t = 64)]
+        max_paths: usize,
+    },
+    /// Multi-layer shader comparison (bytes, normalized SP3, CFG, IR, resources)
+    Diff {
+        path_a: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        index_a: usize,
+        path_b: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        index_b: usize,
+    },
+    /// Assemble SP3 RDNA2 instructions into verified GFX10 machine code (.rdna2)
+    Assemble {
+        asm_path: PathBuf,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Architecture-aware static occupancy, stall & coalescing performance estimate
+    Perf {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long, default_value = "xbox")]
+        profile: String,
+    },
+    /// Replay a JSON dispatch capture bundle through the RDNA2 software interpreter
+    Replay {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        capture_json: PathBuf,
+    },
+    /// Incrementally index a file/folder or DLL into the persistent SQLite shader database
+    DbIndex {
+        path: PathBuf,
+        #[arg(long, default_value = "default")]
+        build_tag: String,
+        #[arg(long)]
+        db_path: Option<PathBuf>,
+    },
+    /// List registered extensible architecture/analysis/backend plugins
+    Plugins,
 }
 
 fn load_decompiled(
@@ -333,6 +398,137 @@ fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&diff).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        })(),
+        Some(Cmd::Sim {
+            path,
+            index,
+            max_steps,
+        }) => load_decompiled(&path, index, false).and_then(|(_, dec)| {
+            let cfg = InterpConfig {
+                wave_width: if dec.loaded.wave64 {
+                    WaveWidth::Wave64
+                } else {
+                    WaveWidth::Wave32
+                },
+                max_steps,
+                ..Default::default()
+            };
+            let mut interp = Interpreter::new(dec.instructions.clone(), &cfg);
+            let sum = interp.run().map_err(|e| e.to_string())?;
+            println!(
+                "Software RDNA2 Simulation halted={} steps={} exec={:#x} vcc={:#x} scc={} exports={} mem_ops={}",
+                sum.halted, sum.steps, sum.final_exec, sum.final_vcc, sum.final_scc, sum.exports, sum.memory_accesses
+            );
+            Ok(())
+        }),
+        Some(Cmd::Symbolic {
+            path,
+            index,
+            max_paths,
+        }) => load_decompiled(&path, index, false).and_then(|(_, dec)| {
+            let cfg = SymbolicConfig {
+                max_paths,
+                ..Default::default()
+            };
+            let rep = explore_symbolic(&dec.ir_readable, &dec.cfg, &cfg);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }),
+        Some(Cmd::Diff {
+            path_a,
+            index_a,
+            path_b,
+            index_b,
+        }) => (|| {
+            let (_, a) = load_decompiled(&path_a, index_a, false)?;
+            let (_, b) = load_decompiled(&path_b, index_b, false)?;
+            let rep = diff_shaders(&a, &b);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        })(),
+        Some(Cmd::Assemble { asm_path, out }) => (|| {
+            let src = fs::read_to_string(&asm_path).map_err(|e| e.to_string())?;
+            let prog = assemble(&src).map_err(|e| e.to_string())?;
+            if let Some(p) = out {
+                fs::write(&p, &prog.bytes).map_err(|e| e.to_string())?;
+                println!(
+                    "Assembled {} bytes ({} round-trip insts) -> {}",
+                    prog.bytes.len(),
+                    prog.round_trip_inst_count,
+                    p.display()
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&prog).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
+        })(),
+        Some(Cmd::Perf {
+            path,
+            index,
+            profile,
+        }) => load_decompiled(&path, index, false).and_then(|(_, dec)| {
+            let p = match profile.to_ascii_lowercase().as_str() {
+                "rx6800" | "desktop" => GpuArchProfile::desktop_rdna2_rx6800(),
+                "ada" | "nvidia" => GpuArchProfile::nvidia_ada_translation(),
+                _ => GpuArchProfile::xbox_series_x_rdna2(),
+            };
+            let rep = analyze_performance(&dec, &p);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }),
+        Some(Cmd::Replay {
+            path,
+            index,
+            capture_json,
+        }) => (|| {
+            let (_, dec) = load_decompiled(&path, index, false)?;
+            let raw = fs::read_to_string(&capture_json).map_err(|e| e.to_string())?;
+            let cap: ShaderCaptureBundle = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let rep = replay_capture(&dec.instructions, &cap, ToleranceConfig::default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        })(),
+        Some(Cmd::DbIndex {
+            path,
+            build_tag,
+            db_path,
+        }) => (|| {
+            let report = run_audit_with_options(&path, None, false, true, None)?;
+            let target = db_path.unwrap_or_else(default_db_path);
+            let mut db = ResearchDatabase::open(&target).map_err(|e| e.to_string())?;
+            let upserted = db
+                .index_audit_report(&build_tag, &report)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Indexed {} programs ({upserted} inserted/updated) under build '{}' -> {}",
+                report.total_programs,
+                build_tag,
+                target.display()
+            );
+            Ok(())
+        })(),
+        Some(Cmd::Plugins) => (|| {
+            let reg = PluginRegistry::with_builtin_examples();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reg.list_plugins()).map_err(|e| e.to_string())?
             );
             Ok(())
         })(),
