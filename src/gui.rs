@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -11,7 +11,8 @@ use gtavi_shader_decompiler::analysis::analyze;
 use gtavi_shader_decompiler::analysis::cfg::ControlFlowGraph;
 use gtavi_shader_decompiler::audit::{AuditControl, AuditReport, run_audit_with_options};
 use gtavi_shader_decompiler::backend::{
-    BackendTarget, CompileOutcome, compile_recompilable_hlsl_to_dxil,
+    BackendTarget, BinaryTarget, CompileOptions, CompileOutcome, compile_recompilable_hlsl_to_dxil,
+    compile_shader,
 };
 use gtavi_shader_decompiler::container::metadata::DxbcMetadata;
 use gtavi_shader_decompiler::container::native::HwStage;
@@ -103,6 +104,7 @@ pub struct ShaderLabApp {
     bg_rx: Option<mpsc::Receiver<BgMessage>>,
     bg_ctrl: Option<Arc<AuditControl>>,
     bg_progress: Option<(usize, usize)>,
+    compile_job: Option<CompileJob>,
     layout: WorkbenchLayout,
     ws: WorkbenchState,
 }
@@ -134,6 +136,7 @@ pub fn launch_gui(initial_path: Option<&Path>) -> Result<(), String> {
         bg_rx: None,
         bg_ctrl: None,
         bg_progress: None,
+        compile_job: None,
         layout: load_layout(),
         ws: WorkbenchState::default(),
     };
@@ -255,7 +258,65 @@ fn demo_entry() -> ShaderEntry {
     })
 }
 
+struct CompileJob {
+    result: mpsc::Receiver<Result<String, String>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for CompileJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 impl ShaderLabApp {
+    fn export_binary(&mut self, ctx: &egui::Context, target: BinaryTarget) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let extension = match target {
+            BinaryTarget::Dxil => "dxil",
+            BinaryTarget::Spirv => "spv",
+        };
+        let Some(output) = rfd::FileDialog::new()
+            .add_filter(extension, &[extension])
+            .set_file_name(format!("shader.{extension}"))
+            .save_file()
+        else {
+            return;
+        };
+        let source = active.hlsl_recompilable.clone();
+        let stage = active.loaded.stage;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (sender, result) = mpsc::channel();
+        self.compile_job = Some(CompileJob { result, cancel });
+        self.status = format!("Compiling {target:?}");
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let options = CompileOptions {
+                target,
+                ..CompileOptions::default()
+            };
+            let result = compile_shader(&source, stage, &options, Some(&worker_cancel))
+                .map_err(|error| error.to_string())
+                .and_then(|artifact| {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err("Compilation cancelled".into());
+                    }
+                    artifact.save(&output).map_err(|error| error.to_string())?;
+                    Ok(format!(
+                        "Saved {} bytes to {} ({:?})",
+                        artifact.size_bytes,
+                        output.display(),
+                        artifact.validation
+                    ))
+                });
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
     fn start_background_load(&mut self, path: PathBuf, max_files: Option<usize>) {
         if let Some(ref c) = self.bg_ctrl {
             c.cancel.store(true, Ordering::Relaxed);
@@ -416,6 +477,19 @@ impl ShaderLabApp {
 impl eframe::App for ShaderLabApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background();
+        if let Some(job) = &self.compile_job {
+            match job.result.try_recv() {
+                Ok(result) => {
+                    self.status = result.unwrap_or_else(|error| error);
+                    self.compile_job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status = "Compilation worker disconnected".into();
+                    self.compile_job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if self.bg_rx.is_some() {
             ctx.request_repaint();
         }
@@ -512,6 +586,18 @@ impl eframe::App for ShaderLabApp {
                     ui.separator();
                     if ui.button("Verify DXC").clicked() {
                         self.run_dxc_verify_on_active();
+                    }
+                    if let Some(job) = &self.compile_job {
+                        if ui.button("Cancel compile").clicked() {
+                            job.cancel.store(true, Ordering::Relaxed);
+                        }
+                    } else {
+                        if ui.button("Export DXIL").clicked() {
+                            self.export_binary(ctx, BinaryTarget::Dxil);
+                        }
+                        if ui.button("Export SPIR-V").clicked() {
+                            self.export_binary(ctx, BinaryTarget::Spirv);
+                        }
                     }
                     if ui.button("Export JSON v1").clicked()
                         && let Some(ref dec) = self.active
@@ -1035,11 +1121,11 @@ fn draw_rt_and_xbox(ui: &mut egui::Ui, dec: &DecompiledShader) {
         ui.heading("Ray-Tracing & BVH Traversal Analysis");
         ui.monospace(format!("Candidate Status: {:?}", dec.ray_tracing.candidate_status));
         ui.monospace(format!(
-            "BVH Calls: {} | Loops w/ BVH: {} | LDS Stack: {} | Scratch Stack: {} | Global Loads: {} | Atomics: {}",
+            "BVH Calls: {} | Loops w/ BVH: {} | LDS Access: {} | Scratch Access: {} | Global Loads: {} | Atomics: {}",
             dec.ray_tracing.bvh_call_count,
             dec.ray_tracing.traversal_loop_count,
-            dec.ray_tracing.uses_lds_traversal_stack,
-            dec.ray_tracing.uses_scratch_stack,
+            dec.ray_tracing.observed_lds_accesses,
+            dec.ray_tracing.observed_scratch_accesses,
             dec.ray_tracing.global_pointer_loads,
             dec.ray_tracing.buffer_atomics,
         ));
@@ -1177,12 +1263,13 @@ fn draw_backends_and_validation(ui: &mut egui::Ui, dec: &DecompiledShader) {
                 BackendTarget::Spirv => "SPIR-V",
             };
             ui.monospace(format!(
-                "{name:<7} Native={} Lowered={} Emulated={} Partial={} Unsupported={} Blockers={:?}",
+                "{name:<7} Native={} Lowered={} Emulated={} Partial={} Unsupported={} Unknown={} Blockers={:?}",
                 sum.native_count,
                 sum.lowered_count,
                 sum.emulated_count,
                 sum.partial_count,
                 sum.unsupported_count,
+                sum.unknown_count,
                 sum.blockers
             ));
         }

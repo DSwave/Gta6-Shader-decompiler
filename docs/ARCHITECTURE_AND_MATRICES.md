@@ -1,5 +1,7 @@
 # ShaderLab Architecture, Coverage Matrices & Research Reference
 
+See [Execution and validation](EXECUTION_AND_VALIDATION.md) for the current hardware, compilation, replay, and capability evidence.
+
 ## 1. Module Architecture (Phases 1–10)
 
 | Module | Phase | Responsibility & Boundaries |
@@ -15,7 +17,7 @@
 | `src/diff/` | Phase 4 | Multi-layer comparison: byte hunks, register-normalized SP3 LCS alignment, CFG delta, resource diff, normalized IR equivalence, overall similarity % |
 | `src/asm/` | Phase 5 | Two-pass SP3 assembler (`SOPP`/`SOPK`/`SOP1`/`SOPC`/`SOP2`/`VOP1`/`VOP2`/`VOPC`/`VOP3`) reusing `isa::opcodes`, label/branch resolution, literals, mandatory `isa::decode` round-trip check |
 | `src/perf/` | Phase 6 | Static architectural occupancy, register/LDS bottlenecks, pipeline stall heuristics, coalescing risk & Wave64->Wave32 translation penalties (explicitly NOT timed GPU hardware counters) |
-| `src/replay/` | Phase 7 | Imports `ShaderCaptureBundle` JSON dispatch dumps, executes active waves through `interp`, validates outputs within `abs_tol`/`rel_tol` tolerances |
+| `src/replay/` | Phase 7 | Imports capture JSON, schedules deterministic workgroups with shared LDS, and reports typed output comparisons and execution status |
 | `src/db/` | Phase 8 | Embedded `rusqlite` SQLite database (`shaders`, `annotations`, `relationships`), incremental semantic-hash indexing, duplicate clusters, similarity query, cross-build diff, JSON v1 export |
 | `src/plugin/` | Phase 9 | Trait-based container/ISA/IR-pass/decompiler/validator/exporter extension registry + standalone non-RDNA2 `ToyStackGPU` example plugin (`src/plugin/example_arch.rs`) |
 | `src/gui.rs`, `src/gui_panels.rs` | Phase 10 | Dockable multi-panel `egui` workbench with persistent JSON layout (`layout.json`), keyboard shortcuts (`F5`/`F9`/`F10`/`Ctrl+1..9`), background async scanning & cancellation |

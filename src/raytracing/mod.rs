@@ -11,6 +11,7 @@ pub enum RayQueryCandidateStatus {
     StrongRayQueryCandidate,
     NeedsTraversalLoopRewrite,
     NonTrivialBlocked,
+    InsufficientEvidence,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,7 +31,11 @@ pub struct RayTracingAnalysis {
     pub call_sites: Vec<BvhCallSite>,
     pub traversal_loop_count: usize,
     pub uses_lds_traversal_stack: bool,
+    #[serde(default)]
+    pub observed_lds_accesses: bool,
     pub uses_scratch_stack: bool,
+    #[serde(default)]
+    pub observed_scratch_accesses: bool,
     pub global_pointer_loads: usize,
     pub buffer_atomics: usize,
     pub candidate_status: RayQueryCandidateStatus,
@@ -44,8 +49,8 @@ pub fn analyze_ray_tracing(
     cfg: &ControlFlowGraph,
 ) -> RayTracingAnalysis {
     let mut call_sites = Vec::new();
-    let mut uses_lds_traversal_stack = false;
-    let mut uses_scratch_stack = false;
+    let mut observed_lds_accesses = false;
+    let mut observed_scratch_accesses = false;
     let mut global_pointer_loads = 0usize;
     let mut buffer_atomics = 0usize;
     let mut loop_headers_with_bvh: BTreeSet<usize> = BTreeSet::new();
@@ -82,10 +87,10 @@ pub fn analyze_ray_tracing(
         if matches!(inst.encoding, Encoding::Ds)
             && (name.contains("read") || name.contains("write"))
         {
-            uses_lds_traversal_stack = true;
+            observed_lds_accesses = true;
         }
         if matches!(inst.encoding, Encoding::Scratch) {
-            uses_scratch_stack = true;
+            observed_scratch_accesses = true;
         }
         if matches!(inst.encoding, Encoding::Global | Encoding::Flat) && name.contains("load") {
             global_pointer_loads += 1;
@@ -100,8 +105,10 @@ pub fn analyze_ray_tracing(
             bvh_call_count: 0,
             call_sites,
             traversal_loop_count: 0,
-            uses_lds_traversal_stack,
-            uses_scratch_stack,
+            uses_lds_traversal_stack: false,
+            uses_scratch_stack: false,
+            observed_lds_accesses,
+            observed_scratch_accesses,
             global_pointer_loads,
             buffer_atomics,
             candidate_status: RayQueryCandidateStatus::NotRayTracing,
@@ -115,7 +122,7 @@ pub fn analyze_ray_tracing(
 
     if !loop_headers_with_bvh.is_empty() {
         eligibility_reasons.push(format!(
-            "Found {} natural BVH traversal loop(s) wrapping {} intersection call(s); short-stack pattern matches standard inline ray-query loop structure.",
+            "Found {} natural BVH traversal loop(s) wrapping {} intersection call(s); the loop is a candidate for data-flow analysis.",
             loop_headers_with_bvh.len(),
             call_sites.len()
         ));
@@ -129,30 +136,27 @@ pub fn analyze_ray_tracing(
     if shader.is_spilled_user_data {
         blockers.push("Spilled user-data ABI routes acceleration-structure pointers through s0/(s1 & 0xff) instead of standard root SRVs.".into());
     }
-    if uses_lds_traversal_stack {
-        eligibility_reasons.push("Traversal stack uses LDS/groupshared array, which can be elided when replacing software loop with hardware RayQuery traversal.".into());
-    }
-    if uses_scratch_stack {
-        blockers.push("Uses per-lane Scratch memory stack for traversal state; lifting requires isolating hit state outputs cleanly from stack spill writes.".into());
+    if observed_lds_accesses || observed_scratch_accesses {
+        blockers.push(
+            "LDS or scratch accesses observed. Their relation to traversal state is unverified."
+                .into(),
+        );
     }
     if shader.wave64 {
         blockers.push("Wave64 wave-mask semantics around traversal termination conditions require careful per-lane EXEC verification.".into());
     }
 
-    let candidate_status = if blockers.is_empty() && !loop_headers_with_bvh.is_empty() {
-        RayQueryCandidateStatus::StrongRayQueryCandidate
-    } else if !loop_headers_with_bvh.is_empty() && call_sites.len() <= 8 {
-        RayQueryCandidateStatus::NeedsTraversalLoopRewrite
-    } else {
-        RayQueryCandidateStatus::NonTrivialBlocked
-    };
+    blockers.push("Ray inputs, hit selection, and acceleration-structure compatibility require proof before native translation.".into());
+    let candidate_status = RayQueryCandidateStatus::InsufficientEvidence;
 
     RayTracingAnalysis {
         bvh_call_count: call_sites.len(),
         call_sites,
         traversal_loop_count: loop_headers_with_bvh.len(),
-        uses_lds_traversal_stack,
-        uses_scratch_stack,
+        uses_lds_traversal_stack: false,
+        uses_scratch_stack: false,
+        observed_lds_accesses,
+        observed_scratch_accesses,
         global_pointer_loads,
         buffer_atomics,
         candidate_status,

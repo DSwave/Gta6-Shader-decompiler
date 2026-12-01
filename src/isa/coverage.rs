@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{Encoding, Instruction};
+use super::{Encoding, Instruction, name};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BackendSupportLevel {
@@ -9,268 +9,184 @@ pub enum BackendSupportLevel {
     SoftwareEmulation,
     PartiallySupported,
     Unsupported,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    Supported,
+    Partial,
+    Emulated,
+    ImplementedUnverified,
+    VerifiedByFixture,
+    Unsupported,
+    #[default]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpcodeSemantics {
     pub mnemonic: String,
     pub encoding: String,
+    #[serde(default)]
+    pub opcode: u16,
     pub category: String,
+    #[serde(default)]
+    pub binary_decode: Capability,
+    #[serde(default)]
+    pub operand_decode: Capability,
+    #[serde(default)]
+    pub modifiers: Capability,
+    #[serde(default)]
+    pub ir_lifting: Capability,
+    #[serde(default)]
+    pub interpreter: Capability,
     pub hlsl_support: BackendSupportLevel,
     pub dxil_support: BackendSupportLevel,
     pub spirv_support: BackendSupportLevel,
+    #[serde(default)]
+    pub symbolic_execution: Capability,
+    #[serde(default)]
+    pub assembler: Capability,
+    #[serde(default)]
+    pub reference_validation: Capability,
+    #[serde(default)]
+    pub hardware_validation: Capability,
     pub summary: String,
 }
 
-/// Returns explicit reference semantics for an instruction, marking unknown opcodes explicitly
-/// rather than fabricating behavior.
 pub fn describe_instruction(inst: &Instruction) -> OpcodeSemantics {
-    let enc = format!("{:?}", inst.encoding);
-    let Some(name) = inst.name() else {
+    describe_opcode(inst.encoding, inst.opcode, inst.name())
+}
+
+/// Enumerate the named entries in the actual GFX10 decoder, including VOP3 aliases.
+/// An entry only indicates recognition. Semantic claims require separate evidence.
+pub fn opcode_matrix() -> Vec<OpcodeSemantics> {
+    [
+        Encoding::Sop2,
+        Encoding::Sopk,
+        Encoding::Sop1,
+        Encoding::Sopc,
+        Encoding::Sopp,
+        Encoding::Smem,
+        Encoding::Vop2,
+        Encoding::Vop1,
+        Encoding::Vopc,
+        Encoding::Vop3,
+        Encoding::Vop3p,
+        Encoding::Vintrp,
+        Encoding::Ds,
+        Encoding::Mubuf,
+        Encoding::Mtbuf,
+        Encoding::Mimg,
+        Encoding::Exp,
+        Encoding::Flat,
+        Encoding::Global,
+        Encoding::Scratch,
+    ]
+    .into_iter()
+    .flat_map(|encoding| {
+        let max = if encoding == Encoding::Exp { 0 } else { 0x3ff };
+        (0..=max).filter_map(move |opcode| {
+            name(encoding, opcode).map(|name| describe_opcode(encoding, opcode, Some(name)))
+        })
+    })
+    .collect()
+}
+
+fn describe_opcode(encoding: Encoding, opcode: u16, mnemonic: Option<&str>) -> OpcodeSemantics {
+    use BackendSupportLevel as Backend;
+    use Capability::*;
+    let encoding_label = format!("{encoding:?}");
+    let Some(mnemonic) = mnemonic else {
         return OpcodeSemantics {
-            mnemonic: format!("<unknown:{enc}:{:#x}>", inst.opcode),
-            encoding: enc,
-            category: "Unknown".to_owned(),
-            hlsl_support: BackendSupportLevel::Unsupported,
-            dxil_support: BackendSupportLevel::Unsupported,
-            spirv_support: BackendSupportLevel::Unsupported,
-            summary: "Unrecognized GFX10/RDNA2 opcode; preserved explicitly as unsupported without fabrication.".to_owned(),
+            mnemonic: format!("<unknown:{encoding_label}:{opcode:#x}>"),
+            encoding: encoding_label,
+            opcode,
+            category: "Unknown".into(),
+            binary_decode: Partial,
+            operand_decode: Unsupported,
+            modifiers: Unknown,
+            ir_lifting: Unsupported,
+            interpreter: Unsupported,
+            hlsl_support: Backend::Unsupported,
+            dxil_support: Backend::Unsupported,
+            spirv_support: Backend::Unsupported,
+            symbolic_execution: Unsupported,
+            assembler: Unsupported,
+            reference_validation: Unknown,
+            hardware_validation: Unknown,
+            summary: "The encoding is preserved, but the opcode is unrecognized.".into(),
         };
     };
 
-    if name.contains("bvh") {
-        return OpcodeSemantics {
-            mnemonic: name.to_owned(),
-            encoding: enc,
-            category: "RayTracing".to_owned(),
-            hlsl_support: BackendSupportLevel::PartiallySupported,
-            dxil_support: BackendSupportLevel::SemanticLowering,
-            spirv_support: BackendSupportLevel::SemanticLowering,
-            summary: "RDNA2/Xbox hardware BVH box/triangle intersection step (short-stack traversal); requires full loop/AS analysis before lifting to DXR/Vulkan RayQuery.".to_owned(),
-        };
-    }
-
-    let (cat, hlsl, dxil, spirv, summary) = match inst.encoding {
-        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 => {
-            if name.contains("permlane")
-                || name.contains("readfirstlane")
-                || name.contains("readlane")
-                || name.contains("writelane")
-            {
-                (
-                    "WaveShuffle",
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    "Cross-lane wave operation; sensitive to Wave64 vs Wave32 lane mapping.",
-                )
-            } else if name.contains("mbcnt") {
-                (
-                    "WaveMask",
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    "Thread active-bit prefix count; requires Wave32 mask handling when guest is Wave64.",
-                )
-            } else if name.contains("_f64") {
-                (
-                    "VALU64",
-                    BackendSupportLevel::PartiallySupported,
-                    BackendSupportLevel::PartiallySupported,
-                    BackendSupportLevel::PartiallySupported,
-                    "Double-precision vector ALU operation; target GPU shader model limits may require software lowering.",
-                )
-            } else {
-                (
-                    "VALU",
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    "Standard vector arithmetic, conversion, or compare operation.",
-                )
-            }
-        }
-        Encoding::Vop3p => (
-            "PackedFP16/Int",
-            BackendSupportLevel::SemanticLowering,
-            BackendSupportLevel::SemanticLowering,
-            BackendSupportLevel::SemanticLowering,
-            "Packed 16-bit vector operation (VOP3P opsel/neg_hi semantics preserved via half2/unpack lowering).",
-        ),
-        Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
-            if name == "s_setpc_b64" || name == "s_swappc_b64" || name == "s_call_b64" {
-                (
-                    "IndirectControlFlow",
-                    BackendSupportLevel::PartiallySupported,
-                    BackendSupportLevel::PartiallySupported,
-                    BackendSupportLevel::PartiallySupported,
-                    "Indirect or subroutine scalar jump; resolved statically only for far-jump pc-relative idioms.",
-                )
-            } else if name.contains("exec") {
-                (
-                    "ExecMask",
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    "Wave execution-mask manipulation lowered to structured per-lane control flow.",
-                )
-            } else {
-                (
-                    "SALU",
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    "Uniform wave scalar arithmetic, comparison, or constant move.",
-                )
-            }
-        }
-        Encoding::Sopp => {
-            if name == "s_barrier" {
-                (
-                    "Sync",
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    "Workgroup barrier (GroupMemoryBarrierWithGroupSync); unsafe under non-uniform Wave64->Wave32 loops.",
-                )
-            } else if name == "s_sendmsg" || name == "s_sendmsghalt" {
-                (
-                    "ConsoleMessage",
-                    BackendSupportLevel::PartiallySupported,
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::Unsupported,
-                    "Hardware wavefront/GS allocation message (s_sendmsg).",
-                )
-            } else if name.starts_with("s_branch")
-                || name.starts_with("s_cbranch")
-                || name.starts_with("s_endpgm")
-            {
-                (
-                    "ControlFlow",
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    "Branch, conditional branch, or shader program termination.",
-                )
-            } else {
-                (
-                    "ScheduleHint",
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    "Waitcnt/sleep/nop hardware scheduling directive (elided cleanly in high-level HLSL).",
-                )
-            }
-        }
-        Encoding::Smem => (
-            "ScalarMem",
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            "Scalar memory/constant load (including spilled user-data descriptor loads).",
-        ),
-        Encoding::Mubuf | Encoding::Mtbuf => {
-            if name.contains("atomic") {
-                (
-                    "BufferAtomic",
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    "Typed/raw buffer atomic RMW operation.",
-                )
-            } else {
-                (
-                    "BufferMem",
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    "Structured/raw/formatted buffer load or store.",
-                )
-            }
-        }
-        Encoding::Mimg => (
-            "ImageMem",
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            "Texture sampling, gather, image load/store, or resource info query.",
-        ),
-        Encoding::Flat | Encoding::Global | Encoding::Scratch => {
-            if inst.encoding == Encoding::Global && name.contains("atomic") {
-                (
-                    "GlobalAtomic",
-                    BackendSupportLevel::SoftwareEmulation,
-                    BackendSupportLevel::SoftwareEmulation,
-                    BackendSupportLevel::PartiallySupported,
-                    "Raw 64-bit global VA atomic; requires PC address translation (SLOT_MEMORY / physical shadow) unless lifted.",
-                )
-            } else if matches!(inst.encoding, Encoding::Flat | Encoding::Global) {
-                (
-                    "RawGlobalMem",
-                    BackendSupportLevel::SoftwareEmulation,
-                    BackendSupportLevel::SoftwareEmulation,
-                    BackendSupportLevel::PartiallySupported,
-                    "Raw 64-bit pointer memory load/store (40-bit Xbox GPU VA assumptions apply).",
-                )
-            } else {
-                (
-                    "ScratchMem",
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    "Per-thread register spill/stack scratch access lowered to local thread array.",
-                )
-            }
-        }
-        Encoding::Ds => {
-            if name.contains("swizzle") || name.contains("bpermute") || name.contains("permute") {
-                (
-                    "WaveShuffle",
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    BackendSupportLevel::SemanticLowering,
-                    "LDS hardware cross-lane swizzle/permute instruction.",
-                )
-            } else {
-                (
-                    "SharedMem",
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    BackendSupportLevel::NativelySupported,
-                    "Local Data Share (groupshared) memory load, store, or atomic.",
-                )
-            }
-        }
-        Encoding::Vintrp => (
-            "Interpolation",
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            "Pixel shader barycentric attribute interpolation.",
-        ),
-        Encoding::Vopc => (
-            "VectorCmp",
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            "Vector ALU comparison writing VCC or destination SGPR wave bitmask; wave-size sensitive.",
-        ),
-        Encoding::Exp => (
-            "Export",
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            BackendSupportLevel::NativelySupported,
-            "Stage output export (MRT color, depth, clip position, vertex/prim parameters).",
-        ),
+    let mut row = OpcodeSemantics {
+        mnemonic: mnemonic.into(),
+        encoding: encoding_label.clone(),
+        opcode,
+        category: encoding_label,
+        binary_decode: Supported,
+        operand_decode: Unknown,
+        modifiers: Unknown,
+        ir_lifting: Unknown,
+        interpreter: Unknown,
+        hlsl_support: Backend::Unknown,
+        dxil_support: Backend::Unknown,
+        spirv_support: Backend::Unknown,
+        symbolic_execution: Unknown,
+        assembler: Unknown,
+        reference_validation: Unknown,
+        hardware_validation: Unknown,
+        summary: "Opcode name recognized. Operand variants and backend semantics need independent evidence.".into(),
     };
-
-    OpcodeSemantics {
-        mnemonic: name.to_owned(),
-        encoding: enc,
-        category: cat.to_owned(),
-        hlsl_support: hlsl,
-        dxil_support: dxil,
-        spirv_support: spirv,
-        summary: summary.to_owned(),
+    match (encoding, mnemonic) {
+        (Encoding::Sopp, "s_nop" | "s_endpgm") => {
+            row.operand_decode = Supported;
+            row.interpreter = ImplementedUnverified;
+            row.assembler = VerifiedByFixture;
+            row.ir_lifting = ImplementedUnverified;
+            row.hlsl_support = Backend::SemanticLowering;
+            row.summary =
+                "NOP is elided and ordinary program termination lowers to control flow.".into();
+        }
+        (Encoding::Sopp, "s_barrier") => {
+            row.operand_decode = Supported;
+            row.assembler = VerifiedByFixture;
+            row.interpreter = Partial;
+            row.ir_lifting = ImplementedUnverified;
+            row.hlsl_support = Backend::PartiallySupported;
+            row.reference_validation = VerifiedByFixture;
+            row.summary = "Tested in the multi-wave LDS replay fixture. Standalone stepping has no workgroup scheduler.".into();
+        }
+        (Encoding::Vop1, "v_mov_b32") | (Encoding::Vop2, "v_add_nc_u32" | "v_lshlrev_b32") => {
+            row.operand_decode = Partial;
+            row.modifiers = Partial;
+            row.interpreter = Partial;
+            row.assembler = VerifiedByFixture;
+            row.reference_validation = VerifiedByFixture;
+            row.summary = "The unmodified form contributes to the dispatch fixture. DPP and SDWA are outside that evidence.".into();
+        }
+        (Encoding::Ds, "ds_add_u32" | "ds_read_b32") | (Encoding::Global, "global_store_dword") => {
+            row.operand_decode = Partial;
+            row.interpreter = Partial;
+            row.reference_validation = VerifiedByFixture;
+            row.summary = "Tested on aligned LDS dwords or an SGPR-based global address in the replay fixture.".into();
+        }
+        (Encoding::Mimg, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") => {
+            row.category = "RayTracing".into();
+            row.interpreter = Unsupported;
+            row.hlsl_support = Backend::Unsupported;
+            row.dxil_support = Backend::Unsupported;
+            row.spirv_support = Backend::Unsupported;
+            row.summary = "An Xbox BVH intersection instruction needs its traversal region and acceleration-structure layout before native lowering.".into();
+        }
+        (Encoding::Mimg, _)
+        | (Encoding::Sopp, "s_sendmsg" | "s_sendmsghalt" | "s_endpgm_saved") => {
+            row.interpreter = Unsupported;
+            row.summary = "No matching interpreter semantics.".into();
+        }
+        _ => {}
     }
+    row
 }

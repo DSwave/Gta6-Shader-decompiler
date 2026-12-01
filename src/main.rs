@@ -17,8 +17,12 @@ use gtavi_shader_decompiler::interp::{InterpConfig, Interpreter, WaveWidth};
 use gtavi_shader_decompiler::perf::{GpuArchProfile, analyze_performance};
 use gtavi_shader_decompiler::pipeline::DecompiledShader;
 use gtavi_shader_decompiler::plugin::PluginRegistry;
-use gtavi_shader_decompiler::replay::{ShaderCaptureBundle, ToleranceConfig, replay_capture};
+use gtavi_shader_decompiler::replay::{
+    ReplayOptions, ReplayStatus, ShaderCaptureBundle, replay_capture_with_options,
+};
 use gtavi_shader_decompiler::symbolic::{SymbolicConfig, explore_symbolic};
+
+mod hardware_smoke;
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliMode {
@@ -50,6 +54,40 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Emit the GFX10 per-opcode capability matrix as JSON.
+    Coverage,
+    /// Run a bounded, built-in GPU compute fixture and compare readback with a CPU oracle.
+    HardwareSmoke {
+        #[arg(long, value_enum, default_value = "vulkan")]
+        backend: HardwareBackend,
+        /// Select a physical adapter by index.
+        #[arg(long)]
+        adapter: Option<usize>,
+    },
+    /// Compile reconstructed HLSL and export the shader binary.
+    Compile {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long, value_enum)]
+        target: CompileTarget,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 5)]
+        shader_model_minor: u8,
+        #[arg(long)]
+        entry: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        optimization: u8,
+        #[arg(long)]
+        debug: bool,
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        cache_directory: Option<PathBuf>,
+        #[arg(long)]
+        require_external_spirv_validation: bool,
+    },
     /// Launch the native ShaderLab desktop GUI workbench
     Gui { path: Option<PathBuf> },
     /// Inspect shader containers, metadata, signatures, RT eligibility & Xbox ABI
@@ -178,6 +216,9 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         index: usize,
         capture_json: PathBuf,
+        /// JSON replay options, including the register layout and per-buffer formats
+        #[arg(long)]
+        options: Option<PathBuf>,
     },
     /// Incrementally index a file/folder or DLL into the persistent SQLite shader database
     DbIndex {
@@ -189,6 +230,18 @@ enum Cmd {
     },
     /// List registered extensible architecture/analysis/backend plugins
     Plugins,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum HardwareBackend {
+    Vulkan,
+    D3d12,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CompileTarget {
+    Dxil,
+    Spirv,
 }
 
 fn load_decompiled(
@@ -490,20 +543,79 @@ fn main() {
             );
             Ok(())
         }),
+        Some(Cmd::Coverage) => (|| {
+            let matrix = gtavi_shader_decompiler::isa::coverage::opcode_matrix();
+            serde_json::to_writer_pretty(std::io::stdout().lock(), &matrix).map_err(|e| e.to_string())?;
+            println!();
+            Ok(())
+        })(),
+        Some(Cmd::HardwareSmoke { backend, adapter }) => (|| {
+            let report = match backend {
+                HardwareBackend::Vulkan => hardware_smoke::vulkan::run_fixture(adapter),
+                HardwareBackend::D3d12 => {
+                    #[cfg(windows)]
+                    { hardware_smoke::d3d12::run_fixture(adapter) }
+                    #[cfg(not(windows))]
+                    { Err("D3D12 hardware execution requires Windows".into()) }
+                }
+            }?;
+            println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+            if !report.passed() {
+                std::process::exit(2);
+            }
+            Ok(())
+        })(),
+        Some(Cmd::Compile { path, index, target, output, shader_model_minor, entry,
+            optimization, debug, timeout_ms, cache_directory, require_external_spirv_validation }) => (|| {
+            use gtavi_shader_decompiler::backend::{BinaryTarget, CompileOptions, compile_shader};
+            let (_, dec) = load_decompiled(&path, index, false)?;
+            let opts = CompileOptions {
+                target: match target {
+                    CompileTarget::Dxil => BinaryTarget::Dxil,
+                    CompileTarget::Spirv => BinaryTarget::Spirv,
+                },
+                shader_model_minor,
+                entry_point: entry,
+                optimization,
+                debug,
+                timeout: std::time::Duration::from_millis(timeout_ms),
+                cache_directory,
+                require_external_spirv_validation,
+            };
+            match compile_shader(&dec.hlsl_recompilable, dec.loaded.stage, &opts, None) {
+                Ok(artifact) => {
+                    artifact.save(&output).map_err(|error| error.to_string())?;
+                    println!("{}", serde_json::to_string_pretty(&artifact).map_err(|e| e.to_string())?);
+                    Ok(())
+                }
+                Err(error) => {
+                    println!("{}", serde_json::to_string_pretty(&error).map_err(|e| e.to_string())?);
+                    std::process::exit(2)
+                }
+            }
+        })(),
         Some(Cmd::Replay {
             path,
             index,
             capture_json,
+            options,
         }) => (|| {
             let (_, dec) = load_decompiled(&path, index, false)?;
-            let raw = fs::read_to_string(&capture_json).map_err(|e| e.to_string())?;
-            let cap: ShaderCaptureBundle = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            let rep = replay_capture(&dec.instructions, &cap, ToleranceConfig::default());
+            let cap: ShaderCaptureBundle = read_bounded_json(&capture_json, 128 * 1024 * 1024)?;
+            let options: ReplayOptions = options
+                .map(|path| read_bounded_json(&path, 1024 * 1024))
+                .transpose()?
+                .unwrap_or_default();
+            let rep = replay_capture_with_options(&dec.instructions, &cap, &options);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
             );
-            Ok(())
+            match rep.status {
+                ReplayStatus::CompletedValidated => Ok(()),
+                ReplayStatus::CompletedWithMismatches => std::process::exit(2),
+                _ => std::process::exit(3),
+            }
         })(),
         Some(Cmd::DbIndex {
             path,
@@ -538,4 +650,23 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+}
+
+fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    limit: u64,
+) -> Result<T, String> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{} exceeds the {limit}-byte JSON input limit",
+            path.display()
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }

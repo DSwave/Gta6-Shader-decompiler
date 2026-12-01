@@ -433,17 +433,17 @@ impl Interpreter {
                 max_steps: self.max_steps,
             });
         }
-        let inst = self
-            .instructions
-            .get(self.state.pc_idx)
-            .ok_or(InterpError::InvalidBranchTarget {
-                from_offset: self.state.pc_offset,
-                target: self.state.pc_offset,
-            })?
-            .clone();
+        let inst =
+            self.instructions
+                .get(self.state.pc_idx)
+                .ok_or(InterpError::InvalidBranchTarget {
+                    from_offset: self.state.pc_offset,
+                    target: self.state.pc_offset,
+                })?;
 
         let executed_offset = inst.offset;
-        let next_linear_offset = inst.offset + inst.words.len() * 4;
+        let words_len = inst.words.len();
+        let next_linear_offset = executed_offset + words_len * 4;
         let name = inst
             .name()
             .ok_or_else(|| InterpError::UnsupportedInstruction {
@@ -457,17 +457,17 @@ impl Interpreter {
 
         match &fields {
             Fields::Sopp { imm } => match name {
-                "s_endpgm" | "s_endpgm_saved" => {
+                "s_endpgm" => {
                     self.state.halted = true;
                 }
                 "s_nop" | "s_waitcnt" | "s_waitcnt_vscnt" | "s_waitcnt_vmcnt"
                 | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_waitcnt_depctr" | "s_barrier"
-                | "s_clause" | "s_sendmsg" => {}
+                | "s_clause" => {}
                 "s_branch" => {
-                    let target = disp_target(inst.offset, inst.words.len(), *imm);
+                    let target = disp_target(executed_offset, words_len, *imm);
                     self.state.branch_history.push(BranchRecord {
                         step: self.state.steps,
-                        offset: inst.offset,
+                        offset: executed_offset,
                         mnemonic: name.to_owned(),
                         taken: true,
                         target_offset: target,
@@ -486,10 +486,10 @@ impl Interpreter {
                         "s_cbranch_execnz" => self.state.exec != 0,
                         _ => false,
                     };
-                    let target = disp_target(inst.offset, inst.words.len(), *imm);
+                    let target = disp_target(executed_offset, words_len, *imm);
                     self.state.branch_history.push(BranchRecord {
                         step: self.state.steps,
-                        offset: inst.offset,
+                        offset: executed_offset,
                         mnemonic: name.to_owned(),
                         taken: cond,
                         target_offset: if cond { target } else { next_linear_offset },
@@ -501,17 +501,16 @@ impl Interpreter {
                 }
                 _ => {
                     return Err(InterpError::UnsupportedInstruction {
-                        offset: inst.offset,
+                        offset: executed_offset,
                         mnemonic: name.to_owned(),
                     });
                 }
             },
             Fields::Sop { dst, src, imm } => {
-                jump_target =
-                    self.exec_sop(name, inst.offset, inst.words.len(), *dst, src, *imm)?;
+                jump_target = self.exec_sop(name, executed_offset, words_len, *dst, src, *imm)?;
             }
             Fields::Valu(v) => {
-                self.exec_valu(name, inst.offset, v)?;
+                self.exec_valu(name, executed_offset, v)?;
             }
             Fields::Smem {
                 data,
@@ -520,7 +519,7 @@ impl Interpreter {
                 soffset,
                 ..
             } => {
-                self.exec_smem(name, inst.offset, *data, *base, *offset, *soffset)?;
+                self.exec_smem(name, executed_offset, *data, *base, *offset, *soffset)?;
             }
             Fields::Ds {
                 dst,
@@ -528,9 +527,15 @@ impl Interpreter {
                 data,
                 offset0,
                 offset1,
-                ..
+                gds,
             } => {
-                self.exec_ds(name, inst.offset, *dst, *addr, data, *offset0, *offset1)?;
+                if *gds {
+                    return Err(InterpError::UnsupportedInstruction {
+                        offset: executed_offset,
+                        mnemonic: format!("{name} with GDS addressing"),
+                    });
+                }
+                self.exec_ds(name, executed_offset, *dst, *addr, data, *offset0, *offset1)?;
             }
             Fields::Flat {
                 dst,
@@ -538,9 +543,16 @@ impl Interpreter {
                 data,
                 saddr,
                 offset,
+                lds,
                 ..
             } => {
-                self.exec_flat(name, inst.offset, *dst, *addr, *data, *saddr, *offset)?;
+                if *lds {
+                    return Err(InterpError::UnsupportedInstruction {
+                        offset: executed_offset,
+                        mnemonic: format!("{name} with LDS return"),
+                    });
+                }
+                self.exec_flat(name, executed_offset, *dst, *addr, *data, *saddr, *offset)?;
             }
             Fields::Buffer {
                 data,
@@ -550,18 +562,29 @@ impl Interpreter {
                 offset,
                 offen,
                 idxen,
-                ..
+                format,
+                lds,
+                tfe,
+                cache,
             } => {
+                if *idxen || *tfe || *lds || format.is_some() {
+                    return Err(InterpError::UnsupportedInstruction {
+                        offset: executed_offset,
+                        mnemonic: format!(
+                            "{name} with unsupported buffer addressing, return, or format"
+                        ),
+                    });
+                }
                 self.exec_buffer(
                     name,
-                    inst.offset,
+                    executed_offset,
                     *data,
                     *addr,
                     *rsrc,
                     *soffset,
                     *offset,
                     *offen,
-                    *idxen,
+                    cache.glc,
                 )?;
             }
             Fields::Exp {
@@ -589,7 +612,7 @@ impl Interpreter {
             }
             _ => {
                 return Err(InterpError::UnsupportedInstruction {
-                    offset: inst.offset,
+                    offset: executed_offset,
                     mnemonic: name.to_owned(),
                 });
             }
@@ -970,6 +993,13 @@ impl Interpreter {
     fn exec_valu(&mut self, name: &str, offset: usize, v: &Valu) -> Result<(), InterpError> {
         let lanes = self.state.wave_width.lane_count();
 
+        if v.sdwa.is_some() || v.dpp.is_some() || v.opsel != 0 || v.opsel_hi != 0 || v.neg_hi != 0 {
+            return Err(InterpError::UnsupportedInstruction {
+                offset,
+                mnemonic: format!("{name} with SDWA, DPP, or packed modifiers"),
+            });
+        }
+
         // Cross-lane instructions first
         match name {
             "v_readfirstlane_b32" => {
@@ -1344,7 +1374,13 @@ impl Interpreter {
             if !self.state.lane_active(l) {
                 continue;
             }
-            let base = self.eval_operand_lane(&addr_op, l)? as usize + usize::from(offset0);
+            let address = self.eval_operand_lane(&addr_op, l)? as usize;
+            let immediate = if name == "ds_read2_b32" {
+                usize::from(offset0) * 4
+            } else {
+                usize::from(u16::from_le_bytes([offset0, offset1]))
+            };
+            let base = address + immediate;
             match name {
                 "ds_write_b32" => {
                     let v = self.eval_operand_lane(&data[0], l)?;
@@ -1364,7 +1400,7 @@ impl Interpreter {
                         self.state.write_vgpr(reg, l, lo)?;
                         if name == "ds_read2_b32" {
                             let hi =
-                                lds_read_u32(&self.state.lds, base + usize::from(offset1) * 4)?;
+                                lds_read_u32(&self.state.lds, address + usize::from(offset1) * 4)?;
                             self.state.write_vgpr(reg + 1, l, hi)?;
                         }
                     }
@@ -1421,11 +1457,13 @@ impl Interpreter {
             let va_base = if let Some(Operand::Scalar { code, .. }) = saddr {
                 let sbase = self.state.read_sgpr_u64(code);
                 let voff = self.eval_operand_lane(&addr_op, l)? as u64;
-                (sbase.wrapping_add(voff) as i64 + i64::from(offset)) as u64
+                sbase
+                    .wrapping_add(voff)
+                    .wrapping_add_signed(i64::from(offset))
             } else if let Operand::Vector { reg, .. } = addr_op {
                 let lo = u64::from(self.state.read_vgpr(reg, l)?);
                 let hi = u64::from(self.state.read_vgpr(reg + 1, l)?);
-                ((lo | (hi << 32)) as i64 + i64::from(offset)) as u64
+                (lo | (hi << 32)).wrapping_add_signed(i64::from(offset))
             } else {
                 0
             };
@@ -1524,7 +1562,7 @@ impl Interpreter {
         soffset: Operand,
         imm_offset: u16,
         offen: bool,
-        _idxen: bool,
+        return_atomic_value: bool,
     ) -> Result<(), InterpError> {
         let base_va = if let Operand::Scalar { code, .. } = rsrc {
             let w0 = u64::from(self.state.read_sgpr(code));
@@ -1601,7 +1639,9 @@ impl Interpreter {
                         self.state
                             .vmem
                             .write_u32(MemorySpace::BufferSrvUav, full_va, new)?;
-                        self.state.write_vgpr(reg, l, old)?;
+                        if return_atomic_value {
+                            self.state.write_vgpr(reg, l, old)?;
+                        }
                     }
                 }
                 _ => {

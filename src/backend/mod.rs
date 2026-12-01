@@ -2,10 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+mod compile;
+pub use compile::{
+    ArtifactValidation, BinaryTarget, CompileError, CompileOptions, ShaderArtifact, compile_shader,
+};
 
 use crate::container::native::HwStage;
 use crate::decompiler::DecompiledHlsl;
@@ -27,6 +27,8 @@ pub struct BackendCapabilitySummary {
     pub emulated_count: usize,
     pub partial_count: usize,
     pub unsupported_count: usize,
+    #[serde(default)]
+    pub unknown_count: usize,
     pub blockers: Vec<String>,
 }
 
@@ -61,21 +63,8 @@ pub fn find_dxc_exe() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    if let Ok(out) = Command::new("where.exe").arg("dxc.exe").output()
-        && out.status.success()
-    {
-        let line = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned();
-        if !line.is_empty() {
-            let pb = PathBuf::from(line);
-            if pb.is_file() {
-                return Some(pb);
-            }
-        }
+    if let Some(path) = tool_on_path("dxc") {
+        return Some(path);
     }
     // Check Windows 10/11 SDK standard paths
     let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
@@ -94,23 +83,19 @@ pub fn find_dxc_exe() -> Option<PathBuf> {
 }
 
 pub fn find_spirv_val() -> Option<PathBuf> {
-    if let Ok(out) = Command::new("where.exe").arg("spirv-val.exe").output()
-        && out.status.success()
+    if let Some(path) = std::env::var_os("SPIRV_VAL_PATH").map(PathBuf::from)
+        && path.is_file()
     {
-        let line = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_owned();
-        if !line.is_empty() {
-            let pb = PathBuf::from(line);
-            if pb.is_file() {
-                return Some(pb);
-            }
-        }
+        return Some(path);
     }
-    None
+    tool_on_path("spirv-val")
+}
+
+fn tool_on_path(name: &str) -> Option<PathBuf> {
+    let binary = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&binary))
+        .find(|path| path.is_file())
 }
 
 pub fn analyze_backend_compatibility(insts: &[Instruction]) -> BackendCompatibilityReport {
@@ -125,6 +110,7 @@ pub fn analyze_backend_compatibility(insts: &[Instruction]) -> BackendCompatibil
         let mut emulated_count = 0usize;
         let mut partial_count = 0usize;
         let mut unsupported_count = 0usize;
+        let mut unknown_count = 0usize;
         let mut blocker_map: BTreeMap<String, usize> = BTreeMap::new();
 
         for inst in insts {
@@ -135,6 +121,7 @@ pub fn analyze_backend_compatibility(insts: &[Instruction]) -> BackendCompatibil
                 BackendTarget::Spirv => sem.spirv_support,
             };
             match lvl {
+                BackendSupportLevel::Unknown => unknown_count += 1,
                 BackendSupportLevel::NativelySupported => native_count += 1,
                 BackendSupportLevel::SemanticLowering => lowered_count += 1,
                 BackendSupportLevel::SoftwareEmulation => {
@@ -152,7 +139,7 @@ pub fn analyze_backend_compatibility(insts: &[Instruction]) -> BackendCompatibil
             }
         }
         let mut blockers: Vec<(String, usize)> = blocker_map.into_iter().collect();
-        blockers.sort_by_key(|a| std::cmp::Reverse(a.1));
+        blockers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         out.push(BackendCapabilitySummary {
             backend: target,
             native_count,
@@ -160,6 +147,7 @@ pub fn analyze_backend_compatibility(insts: &[Instruction]) -> BackendCompatibil
             emulated_count,
             partial_count,
             unsupported_count,
+            unknown_count,
             blockers: blockers
                 .into_iter()
                 .take(8)
@@ -180,123 +168,39 @@ pub fn compile_recompilable_hlsl_to_dxil(
     stage: HwStage,
     _has_outputs: bool,
 ) -> CompileOutcome {
-    if !hlsl.unsupported_for_dxc.is_empty() {
-        let mut dedup = hlsl.unsupported_for_dxc.clone();
-        dedup.sort();
-        dedup.dedup();
-        return CompileOutcome::BlockedUnsupportedOps { ops: dedup };
-    }
-    let Some(dxc) = find_dxc_exe() else {
-        return CompileOutcome::ToolUnavailable {
-            reason: "Windows SDK dxc.exe was not found on PATH or Windows Kits".into(),
-        };
-    };
-
-    let (profile, entry) = match stage {
-        HwStage::Ps => ("ps_6_5", "PSMain"),
-        HwStage::Vs => ("vs_6_5", "VSMain"),
-        HwStage::Ms => ("ms_6_5", "MSMain"),
-        _ => ("cs_6_5", "CSMain"),
-    };
-
-    let pid = std::process::id();
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir();
-    let in_path = dir.join(format!("shaderlab_verify_{pid}_{seq}.hlsl"));
-    let out_path = dir.join(format!("shaderlab_verify_{pid}_{seq}.dxil"));
-    if let Err(e) = fs::write(&in_path, &hlsl.code) {
-        return CompileOutcome::CompilationFailed {
-            stderr: format!("failed to write temp HLSL: {e}"),
-        };
-    }
-
-    let output = Command::new(&dxc)
-        .args(["-T", profile, "-E", entry, "-Fo"])
-        .arg(&out_path)
-        .arg(&in_path)
-        .output();
-
-    let result = match output {
-        Ok(out) if out.status.success() => {
-            let size = fs::metadata(&out_path).map_or(0, |m| m.len() as usize);
-            CompileOutcome::CompiledVerified {
-                output_bytes: size,
-                tool_version: dxc.display().to_string(),
-            }
-        }
-        Ok(out) => CompileOutcome::CompilationFailed {
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        },
-        Err(e) => CompileOutcome::CompilationFailed {
-            stderr: format!("failed to invoke dxc: {e}"),
-        },
-    };
-
-    let _ = fs::remove_file(&in_path);
-    let _ = fs::remove_file(&out_path);
-    result
+    legacy_outcome(compile_shader(
+        hlsl,
+        stage,
+        &CompileOptions::default(),
+        None,
+    ))
 }
 
 pub fn compile_hlsl_to_spirv_and_validate(hlsl: &DecompiledHlsl, stage: HwStage) -> CompileOutcome {
-    if !hlsl.unsupported_for_dxc.is_empty() {
-        let mut dedup = hlsl.unsupported_for_dxc.clone();
-        dedup.sort();
-        dedup.dedup();
-        return CompileOutcome::BlockedUnsupportedOps { ops: dedup };
-    }
-    let Some(dxc) = find_dxc_exe() else {
-        return CompileOutcome::ToolUnavailable {
-            reason: "dxc.exe is unavailable".into(),
-        };
-    };
-    let Some(spirv_val) = find_spirv_val() else {
-        return CompileOutcome::ToolUnavailable {
-            reason: "spirv-val.exe not found on PATH; SPIR-V validation cannot be claimed without spirv-val".into(),
-        };
-    };
+    legacy_outcome(compile_shader(
+        hlsl,
+        stage,
+        &CompileOptions {
+            target: BinaryTarget::Spirv,
+            require_external_spirv_validation: true,
+            ..CompileOptions::default()
+        },
+        None,
+    ))
+}
 
-    let (profile, entry) = match stage {
-        HwStage::Ps => ("ps_6_5", "PSMain"),
-        HwStage::Vs => ("vs_6_5", "VSMain"),
-        _ => ("cs_6_5", "CSMain"),
-    };
-    let pid = std::process::id();
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir();
-    let in_path = dir.join(format!("shaderlab_spv_{pid}_{seq}.hlsl"));
-    let spv_path = dir.join(format!("shaderlab_spv_{pid}_{seq}.spv"));
-    let _ = fs::write(&in_path, &hlsl.code);
-
-    let comp = Command::new(&dxc)
-        .args(["-spirv", "-T", profile, "-E", entry, "-Fo"])
-        .arg(&spv_path)
-        .arg(&in_path)
-        .output();
-
-    let res = match comp {
-        Ok(o) if o.status.success() => {
-            let size = fs::metadata(&spv_path).map_or(0, |m| m.len() as usize);
-            match Command::new(&spirv_val).arg(&spv_path).output() {
-                Ok(v) if v.status.success() => CompileOutcome::CompiledVerified {
-                    output_bytes: size,
-                    tool_version: format!("dxc -spirv + {}", spirv_val.display()),
-                },
-                Ok(v) => CompileOutcome::CompilationFailed {
-                    stderr: String::from_utf8_lossy(&v.stderr).trim().to_owned(),
-                },
-                Err(e) => CompileOutcome::CompilationFailed {
-                    stderr: e.to_string(),
-                },
-            }
+fn legacy_outcome(result: Result<ShaderArtifact, CompileError>) -> CompileOutcome {
+    match result {
+        Ok(artifact) => CompileOutcome::CompiledVerified {
+            output_bytes: artifact.size_bytes,
+            tool_version: artifact.compiler_version,
+        },
+        Err(CompileError::UnsupportedOperations(ops)) => {
+            CompileOutcome::BlockedUnsupportedOps { ops }
         }
-        Ok(o) => CompileOutcome::CompilationFailed {
-            stderr: String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+        Err(CompileError::ToolUnavailable(reason)) => CompileOutcome::ToolUnavailable { reason },
+        Err(error) => CompileOutcome::CompilationFailed {
+            stderr: error.to_string(),
         },
-        Err(e) => CompileOutcome::CompilationFailed {
-            stderr: e.to_string(),
-        },
-    };
-    let _ = fs::remove_file(&in_path);
-    let _ = fs::remove_file(&spv_path);
-    res
+    }
 }

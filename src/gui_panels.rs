@@ -440,13 +440,13 @@ pub fn draw_wavefront_and_replay(
                 Some(cap) => {
                     let rep = replay_capture(&dec.instructions, &cap, ToleranceConfig::default());
                     ws.replay_status = format!(
-                        "Replay '{}': passed={} waves={} lanes={} mismatches={} err={:?}",
+                        "Replay '{}': status={:?} waves={} lanes={} mismatches={} detail={:?}",
                         rep.event_name,
-                        rep.passed,
+                        rep.status,
                         rep.waves_executed,
                         rep.lanes_executed,
                         rep.mismatches.len(),
-                        rep.unsupported_error
+                        rep.diagnostic
                     );
                     ws.replay_report = Some(rep);
                 }

@@ -313,7 +313,11 @@ fn phase7_replay_capture_validates_outputs_with_tolerance() {
         }],
         metadata_notes: vec![],
     };
-    let pass_rep = replay_capture(&insts, &cap_pass, ToleranceConfig::default());
+    let tolerance = ToleranceConfig {
+        compare_as_float: true,
+        ..ToleranceConfig::default()
+    };
+    let pass_rep = replay_capture(&insts, &cap_pass, tolerance);
     assert!(
         pass_rep.passed,
         "expected pass within 1e-4 tolerance: {pass_rep:?}"
@@ -321,7 +325,7 @@ fn phase7_replay_capture_validates_outputs_with_tolerance() {
 
     let mut cap_fail = cap_pass.clone();
     cap_fail.expected_outputs[0].words_u32[0] = 99.0f32.to_bits();
-    let fail_rep = replay_capture(&insts, &cap_fail, ToleranceConfig::default());
+    let fail_rep = replay_capture(&insts, &cap_fail, tolerance);
     assert!(!fail_rep.passed);
     assert_eq!(fail_rep.mismatches.len(), 1);
 }

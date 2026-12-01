@@ -24,7 +24,7 @@ Designed for offline reverse-engineering of `game_scarlett_master.exe`, `XboxBvh
     10. Architecture-Independent Plugin Registry + Persistent Dockable ShaderLab Workbench (src/plugin/, src/gui.rs, src/gui_panels.rs)
 ```
 
-For detailed encoding coverage matrices, verification state semantics, solver scope, and roadmap, see [docs/ARCHITECTURE_AND_MATRICES.md](docs/ARCHITECTURE_AND_MATRICES.md).
+For capability and solver scope, see [Architecture](docs/ARCHITECTURE_AND_MATRICES.md). For DXIL/SPIR-V export, replay options, GPU fixtures, and measurements, see [Execution and validation](docs/EXECUTION_AND_VALIDATION.md).
 
 ---
 
@@ -61,6 +61,13 @@ cargo build --release
 .\target\release\gtavi-shader-decompiler.exe perf "C:\path\to\XboxBvhBuilder.dll" --index 32 --profile ada
 .\target\release\gtavi-shader-decompiler.exe replay kernel.rdna2 capture.json
 
+# Binary artifacts and a controlled hardware compute fixture
+.\target\release\gtavi-shader-decompiler.exe coverage
+.\target\release\gtavi-shader-decompiler.exe compile kernel.rdna2 --target dxil --output kernel.dxil
+.\target\release\gtavi-shader-decompiler.exe compile kernel.rdna2 --target spirv --output kernel.spv
+.\target\release\gtavi-shader-decompiler.exe hardware-smoke --backend d3d12
+.\target\release\gtavi-shader-decompiler.exe hardware-smoke --backend vulkan
+
 # Parallel batch audit, SQLite research DB indexing, cross-build diff & plugins
 .\target\release\gtavi-shader-decompiler.exe audit "C:\path\to\XboxBvhBuilder.dll" --md bvh.md --json bvh.json
 .\target\release\gtavi-shader-decompiler.exe db-index "C:\path\to\XboxBvhBuilder.dll" --build-tag xbox-bvh
@@ -72,7 +79,7 @@ cargo build --release
 
 ## Observed Benchmarks & Test Results
 
-- **Automated Test Suite (`cargo test --all-targets`)**: `54` tests passing (`37` unit container/ISA/codec tests, `7` DXC SM 6.5 / differential IR / malformed-container fuzz tests, and `10` Phase 1–9 expansion tests covering interpreter, debugger, symbolic/SMT equivalence & counterexamples, diffing, assembler round-trip, perf, capture replay, SQLite DB, and the `ToyStackGPU` non-RDNA2 plugin).
+- **Current execution checks and timings** are documented in [Execution and validation](docs/EXECUTION_AND_VALIDATION.md). The following game-corpus numbers are historical.
 - **Real Target `XboxBvhBuilder.dll` (`52` Compute Shaders, `49,572` instructions)**:
   - `100.00%` decoded instruction coverage (`0` unknown opcodes) in **33.0 ms** batch scan (`96.7 ms` cold CLI).
   - Cross-build SQLite DB indexing (`db-index`): **89.5 ms** cold -> **62.0 ms** incremental warm re-index.
