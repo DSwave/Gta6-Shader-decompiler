@@ -13,7 +13,7 @@ use crate::error::ShaderError;
 use crate::ir::IrProgram;
 use crate::ir::lift::lift_program;
 use crate::ir::opt::{OptMode, optimize};
-use crate::isa::{Instruction, decode};
+use crate::isa::Instruction;
 use crate::raytracing::{RayTracingAnalysis, analyze_ray_tracing};
 use crate::validation::VerificationStatus;
 use crate::xbox::{XboxAnalysis, analyze_xbox_container};
@@ -149,7 +149,7 @@ impl DecompiledShader {
             });
         }
 
-        let instructions = decode(&loaded.raw_code)?;
+        let instructions = loaded.decode()?;
         let cfg = ControlFlowGraph::build(&instructions);
         let analysis = analyze(&loaded, &instructions, &cfg);
         let xbox = analyze_xbox_container(&loaded);
@@ -171,13 +171,42 @@ impl DecompiledShader {
             &analysis,
             DecompileMode::Readable,
         );
-        let hlsl_recompilable = decompile_to_hlsl(
+        let mut hlsl_recompilable = decompile_to_hlsl(
             &loaded,
             &cfg,
             &ir_readable,
             &analysis,
             DecompileMode::Recompilable,
         );
+
+        for inst in &instructions {
+            let unsupported_flow = match inst.name() {
+                Some("s_setpc_b64") => !cfg.blocks.iter().any(|block| {
+                    block.end_offset == inst.offset + inst.words.len() * 4
+                        && block
+                            .succs
+                            .iter()
+                            .any(|edge| edge.kind == crate::analysis::cfg::EdgeKind::Unconditional)
+                }),
+                Some(
+                    "s_call_b64"
+                    | "s_swappc_b64"
+                    | "s_subvector_loop_begin"
+                    | "s_subvector_loop_end"
+                    | "s_endpgm_saved"
+                    | "s_endpgm_ordered_ps_done",
+                ) => true,
+                Some(name) if name.starts_with("s_cbranch_cdbg") => true,
+                _ => false,
+            };
+            if unsupported_flow {
+                hlsl_recompilable.unsupported_for_dxc.push(format!(
+                    "{} at {:#x}",
+                    inst.name().unwrap(),
+                    inst.offset
+                ));
+            }
+        }
 
         let backend_report = analyze_backend_compatibility(&instructions);
         let (compiled_dxil, compiled_note) = if run_dxc_compile {

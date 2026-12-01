@@ -174,7 +174,7 @@ fn configure_theme(ctx: &egui::Context) {
 fn make_entry(loaded: LoadedShader) -> ShaderEntry {
     let (summary_insts, bvh_ops, wave64_hazards, barriers, unknown_ops) = match loaded.backend {
         ShaderBackend::NativeRdna2 => {
-            if let Ok(insts) = gtavi_shader_decompiler::isa::decode(&loaded.raw_code) {
+            if let Ok(insts) = loaded.decode() {
                 let cfg = ControlFlowGraph::build(&insts);
                 let a = analyze(&loaded, &insts, &cfg);
                 (
@@ -243,6 +243,7 @@ fn demo_entry() -> ShaderEntry {
         container_offset: 0,
         program_index: 0,
         backend: ShaderBackend::NativeRdna2,
+        target: Default::default(),
         metadata: DxbcMetadata::default(),
         stage: HwStage::Cs,
         wave64: false,
@@ -813,6 +814,7 @@ impl eframe::App for ShaderLabApp {
                         container_offset: 0,
                         program_index: 0,
                         backend: ShaderBackend::NativeRdna2,
+        target: Default::default(),
                         metadata: DxbcMetadata::default(),
                         stage: HwStage::Cs,
                         wave64: false,
@@ -884,6 +886,7 @@ impl ShaderLabApp {
         let disasm_lines: Vec<&str> = dec.disasm.lines().collect();
         let line_map: BTreeMap<usize, usize> = dec.disasm_line_offsets.iter().copied().collect();
         let mut clicked_off = self.selected_offset;
+        let mut debug_here = None;
         let ir_text = dec.ir_text.clone();
 
         ui.columns(3, |cols| {
@@ -911,6 +914,14 @@ impl ShaderLabApp {
                         {
                             clicked_off = Some(o);
                         }
+                        if let Some(offset) = off_here {
+                            resp.context_menu(|ui| {
+                                if ui.button("Start debugging here").clicked() {
+                                    debug_here = Some(offset);
+                                    ui.close_menu();
+                                }
+                            });
+                        }
                     }
                 });
 
@@ -937,6 +948,16 @@ impl ShaderLabApp {
         });
 
         self.selected_offset = clicked_off;
+        if let Some(offset) = debug_here
+            && let Some(debugger) = &mut self.ws.debugger
+        {
+            self.ws.debug_entry = format!("{offset:#x}");
+            self.ws.debug_entry_error = debugger
+                .restart_at(offset)
+                .err()
+                .map(|error| error.to_string());
+            self.tab = ViewTab::Debugger;
+        }
     }
 
     fn draw_interactive_cfg(&mut self, ui: &mut egui::Ui) {

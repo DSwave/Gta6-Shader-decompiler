@@ -76,6 +76,8 @@ pub enum ArchChoice {
 
 pub struct WorkbenchState {
     pub debugger: Option<ShaderDebugger>,
+    pub debug_entry: String,
+    pub debug_entry_error: Option<String>,
     pub init_sgpr_reg: String,
     pub init_sgpr_val: String,
     pub init_vgpr_reg: String,
@@ -131,6 +133,8 @@ impl Default for WorkbenchState {
         };
         Self {
             debugger: None,
+            debug_entry: "0x0".into(),
+            debug_entry_error: None,
             init_sgpr_reg: "s0".into(),
             init_sgpr_val: "0x1000".into(),
             init_vgpr_reg: "v0".into(),
@@ -180,7 +184,10 @@ impl WorkbenchState {
             ..Default::default()
         };
         cfg.vmem.map_zeroed(0x1_0000, 4096, true, "default_uav0");
-        self.debugger = Some(ShaderDebugger::new(dec.instructions.clone(), cfg));
+        self.debug_entry = "0x0".into();
+        self.debug_entry_error = None;
+        self.debugger = (!dec.instructions.is_empty())
+            .then(|| ShaderDebugger::new(dec.instructions.clone(), cfg));
         self.sym_report = None;
         self.refresh_perf(dec);
     }
@@ -203,6 +210,29 @@ pub fn draw_debugger_workspace(ui: &mut egui::Ui, ws: &mut WorkbenchState, dec: 
         );
         return;
     };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Start offset");
+        let entry = ui.add(egui::TextEdit::singleline(&mut ws.debug_entry).desired_width(90.0));
+        if ui.button("Start here").clicked()
+            || entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+        {
+            ws.debug_entry_error = match parse_u32_hex(&ws.debug_entry) {
+                Some(offset) => dbg
+                    .restart_from_code(&dec.loaded.raw_code, offset as usize, dec.loaded.target)
+                    .err(),
+                None => Some("Enter a byte offset, such as 0x20.".into()),
+            };
+        }
+        if ui.button("Reset to entry").clicked() {
+            ws.debug_entry = "0x0".into();
+            ws.debug_entry_error = dbg.restart_at(0).err().map(|error| error.to_string());
+        }
+        ui.monospace(format!("Session starts at {:#x}", dbg.start_offset()));
+    });
+    if let Some(error) = &ws.debug_entry_error {
+        ui.colored_label(Color32::LIGHT_RED, error);
+    }
 
     ui.horizontal_wrapped(|ui| {
         if ui.button("Run (F5)").clicked() {
@@ -296,11 +326,14 @@ pub fn draw_debugger_workspace(ui: &mut egui::Ui, ws: &mut WorkbenchState, dec: 
     };
 
     ui.columns(3, |cols| {
-        cols[0].heading("Instructions (click to toggle BP)");
+        cols[0].heading("Instructions");
+        cols[0].label("Click for breakpoint / right-click to start here");
         ScrollArea::vertical()
             .id_salt("dbg_insts")
             .show(&mut cols[0], |ui| {
-                for inst in &dec.instructions {
+                let mut start = None;
+                let mut breakpoint = None;
+                for inst in &dbg.interp.instructions {
                     let is_pc = cur_off == Some(inst.offset);
                     let has_bp = dbg.has_breakpoint_at(inst.offset);
                     let marker = match (is_pc, has_bp) {
@@ -321,12 +354,25 @@ pub fn draw_debugger_workspace(ui: &mut egui::Ui, ws: &mut WorkbenchState, dec: 
                     } else {
                         Color32::LIGHT_GRAY
                     };
-                    if ui
-                        .selectable_label(is_pc, RichText::new(txt).monospace().color(col))
-                        .clicked()
-                    {
-                        dbg.toggle_address_breakpoint(inst.offset);
+                    let response =
+                        ui.selectable_label(is_pc, RichText::new(txt).monospace().color(col));
+                    if response.clicked() {
+                        breakpoint = Some(inst.offset);
                     }
+                    response.context_menu(|ui| {
+                        if ui.button("Start debugging here").clicked() {
+                            start = Some(inst.offset);
+                            ui.close_menu();
+                        }
+                    });
+                }
+                if let Some(offset) = breakpoint {
+                    dbg.toggle_address_breakpoint(offset);
+                }
+                if let Some(offset) = start {
+                    ws.debug_entry = format!("{offset:#x}");
+                    ws.debug_entry_error =
+                        dbg.restart_at(offset).err().map(|error| error.to_string());
                 }
             });
 

@@ -106,7 +106,9 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
                 ("s_setreg_b32" | "s_setreg_imm32_b32", Some(imm)) => {
                     format!("{}, {regs}", hwreg(*imm))
                 }
-                ("s_call_b64", Some(imm)) => format!("{regs}, {}", label(inst, *imm)),
+                ("s_call_b64" | "s_subvector_loop_begin" | "s_subvector_loop_end", Some(imm)) => {
+                    format!("{regs}, {}", label(inst, *imm))
+                }
                 (_, Some(imm)) if regs.is_empty() => format!("0x{imm:04x}"),
                 (_, Some(imm)) => format!("{regs}, 0x{imm:04x}"),
                 (_, None) => regs,
@@ -532,7 +534,14 @@ fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {
     let mix = name.starts_with("v_fma_mix");
     let src = |i: usize| {
         let o = v.src[i];
-        let mut s = o.to_string();
+        let mut s = match (name, o) {
+            ("v_interp_mov_f32", Operand::Const(p)) => ["p10", "p20", "p0"]
+                .get(usize::from(p))
+                .copied()
+                .unwrap_or("<invalid parameter>")
+                .to_owned(),
+            _ => o.to_string(),
+        };
         if let Some(sdwa) = v.sdwa
             && bit(sdwa.sext, i)
         {

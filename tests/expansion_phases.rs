@@ -37,6 +37,7 @@ fn build_synthetic_decompiled(
         container_offset: 0,
         program_index: 0,
         backend: ShaderBackend::NativeRdna2,
+        target: Default::default(),
         metadata: DxbcMetadata::default(),
         stage: HwStage::Cs,
         wave64,

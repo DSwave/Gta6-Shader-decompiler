@@ -31,6 +31,7 @@ fn synthetic_loaded(id: &str, words: &[u32], wave64: bool) -> LoadedShader {
         container_offset: 0,
         program_index: 0,
         backend: ShaderBackend::NativeRdna2,
+        target: Default::default(),
         metadata: DxbcMetadata::default(),
         stage: HwStage::Cs,
         wave64,

@@ -26,6 +26,13 @@ use std::collections::BTreeMap;
 
 use crate::error::ShaderError;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GfxTarget {
+    #[default]
+    Gfx101x,
+    Gfx103x,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
     Sop2,
@@ -84,14 +91,32 @@ impl Instruction {
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
+    decode_entries(code, &[0])
+}
+
+/// Decode from several known entry points, rejecting overlapping instruction boundaries.
+pub fn decode_entries(code: &[u8], entries: &[usize]) -> Result<Vec<Instruction>, ShaderError> {
+    decode_entries_for(code, entries, GfxTarget::default())
+}
+
+pub fn decode_entries_for(
+    code: &[u8],
+    entries: &[usize],
+    target: GfxTarget,
+) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let mut found = BTreeMap::new();
-    let mut pending = vec![0usize];
+    for &entry in entries {
+        if entry >= code.len() || !entry.is_multiple_of(4) {
+            return Err(isa(entry, "entry is out of bounds or unaligned"));
+        }
+    }
+    let mut pending = entries.iter().rev().copied().collect::<Vec<_>>();
     while let Some(mut offset) = pending.pop() {
         while !found.contains_key(&offset) {
-            let inst = instruction(code, offset)?;
+            let inst = instruction(code, offset, target)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
                 found.range(..at).next_back().map(|(_, i)| i)
@@ -101,7 +126,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
                 Flow::Next => offset = next,
                 Flow::Stop => break,
                 Flow::Jump(target) => offset = target,
-                Flow::Branch(target) => {
+                Flow::Branch(target) | Flow::Call(target) => {
                     pending.push(target);
                     offset = next;
                 }
@@ -127,6 +152,7 @@ pub(crate) enum Flow {
     Jump(usize),
     /// Conditional: to the target or the next instruction.
     Branch(usize),
+    Call(usize),
 }
 
 /// Control flow after `inst`, resolving far jumps. `before(at)` returns the
@@ -159,7 +185,10 @@ fn flow(inst: &Instruction, next: usize, len: usize) -> Result<Flow, ShaderError
         ) => Flow::Stop,
         (Encoding::Sopp, "s_branch") => Flow::Jump(target()?),
         (Encoding::Sopp, name) if name.starts_with("s_cbranch_") => Flow::Branch(target()?),
-        (Encoding::Sopk, "s_call_b64") => Flow::Branch(target()?),
+        (Encoding::Sopk, "s_call_b64") => Flow::Call(target()?),
+        (Encoding::Sopk, "s_subvector_loop_begin" | "s_subvector_loop_end") => {
+            Flow::Branch(target()?)
+        }
         // Indirect jump; `decode` resolves the compiler's far-jump form.
         (Encoding::Sop1, "s_setpc_b64") => Flow::Stop,
         _ => Flow::Next,
@@ -177,43 +206,69 @@ fn far_jump<'a>(
     len: usize,
 ) -> Result<Option<usize>, ShaderError> {
     let n = setpc.words[0] & 0xFF;
-    let mut delta = None;
-    let mut at = setpc.offset;
-    for _ in 0..4 {
-        let Some(prev) = before(at) else {
-            break;
-        };
-        if prev.offset + 4 * prev.words.len() != at {
-            break;
-        }
-        let w = prev.words[0];
-        let (sdst, ssrc0, ssrc1) = ((w >> 16) & 0x7F, w & 0xFF, (w >> 8) & 0xFF);
-        match (prev.encoding, prev.name()) {
-            (Encoding::Sop2, Some(op @ ("s_add_u32" | "s_sub_u32")))
-                if sdst == n && ssrc0 == n && ssrc1 == 0xFF && delta.is_none() =>
-            {
-                // The low dword of a signed 64-bit offset: a backward jump
-                // adds a negative one (its high dword is -1).
-                let literal = i64::from(prev.words[1] as i32);
-                delta = Some(if op == "s_add_u32" { literal } else { -literal });
-            }
-            (Encoding::Sop1, Some("s_getpc_b64")) if sdst == n => {
-                let Some(delta) = delta else { break };
-                // s_getpc_b64 yields the address of the instruction after it.
-                return usize::try_from(prev.offset as i64 + 4 + delta)
-                    .ok()
-                    .filter(|&t| t < len)
-                    .map(Some)
-                    .ok_or(isa(setpc.offset, "far jump target outside the code"));
-            }
-            _ => {}
-        }
-        at = prev.offset;
+    let Some(carry) = before(setpc.offset).filter(|i| i.offset + 4 * i.words.len() == setpc.offset)
+    else {
+        return Ok(None);
+    };
+    let Some(low) = before(carry.offset).filter(|i| i.offset + 4 * i.words.len() == carry.offset)
+    else {
+        return Ok(None);
+    };
+    let Some(getpc) = before(low.offset).filter(|i| i.offset + 4 * i.words.len() == low.offset)
+    else {
+        return Ok(None);
+    };
+    let registers = |i: &Instruction| {
+        let w = i.words[0];
+        ((w >> 16) & 0x7F, w & 0xFF, (w >> 8) & 0xFF)
+    };
+    if getpc.name() != Some("s_getpc_b64")
+        || registers(getpc).0 != n
+        || registers(low) != (n, n, 255)
+        || low.words.len() != 2
+    {
+        return Ok(None);
     }
-    Ok(None)
+    let literal = i64::from(low.words[1] as i32);
+    let hi = if literal < 0 { 193 } else { 128 };
+    if registers(carry) != (n + 1, n + 1, hi) {
+        return Ok(None);
+    }
+    let delta = match (low.name(), carry.name()) {
+        (Some("s_add_u32"), Some("s_addc_u32")) => literal,
+        (Some("s_sub_u32"), Some("s_subb_u32")) => -literal,
+        _ => return Ok(None),
+    };
+    usize::try_from(getpc.offset as i64 + 4 + delta)
+        .ok()
+        .filter(|&target| target < len && target.is_multiple_of(4))
+        .map(Some)
+        .ok_or(isa(
+            setpc.offset,
+            "far jump target is out of bounds or unaligned",
+        ))
 }
 
-fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
+/// Decode one instruction at a caller-supplied dword boundary, without following branches.
+pub fn decode_instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
+    decode_instruction_for(code, offset, GfxTarget::default())
+}
+
+pub fn decode_instruction_for(
+    code: &[u8],
+    offset: usize,
+    target: GfxTarget,
+) -> Result<Instruction, ShaderError> {
+    if offset >= code.len() || !offset.is_multiple_of(4) {
+        return Err(isa(
+            offset,
+            "instruction start is out of bounds or unaligned",
+        ));
+    }
+    instruction(code, offset, target)
+}
+
+fn instruction(code: &[u8], offset: usize, target: GfxTarget) -> Result<Instruction, ShaderError> {
     let word = |i: usize| {
         code.get(offset + 4 * i..offset + 4 * i + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -305,7 +360,11 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         encoding,
         opcode,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
-        name: name(encoding, opcode),
+        name: match (target, name(encoding, opcode)) {
+            (GfxTarget::Gfx103x, Some("v_mac_legacy_f32")) => Some("v_fmac_legacy_f32"),
+            (GfxTarget::Gfx103x, Some("v_mad_legacy_f32")) => Some("v_fma_legacy_f32"),
+            (_, name) => name,
+        },
     })
 }
 

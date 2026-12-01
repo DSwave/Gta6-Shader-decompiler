@@ -9,7 +9,7 @@ Designed for offline reverse-engineering of `game_scarlett_master.exe`, `XboxBvh
 ## Architecture (Phases 1–10)
 
 ```
-  [.dxbc / PE-embedded (.dll/.exe) / VSH1 Cache / Raw .rdna2 / Plugin Containers]
+  [.dxbc / PE-embedded (.dll/.exe) / VSH1 Cache / Xbox Native Blobs / AMDGPU ELF / Raw .rdna2 / Plugin Containers]
                                        │
                                        ▼
      1. Container, Xbox ABI & Ray-Tracing Analyzers (src/container/, src/xbox/, src/raytracing/)
@@ -39,6 +39,30 @@ cargo build --release
 
 ---
 
+## Debugging from a shader offset
+
+Right-click an instruction in the **Disasm|IR|HLSL** or **Debugger** tab and choose
+**Start debugging here**. You can also enter a hexadecimal or decimal byte offset in
+the Debugger. Entering a known secondary entry can expose instructions that are
+unreachable from the shader's default entry. **Restart** keeps the selected offset.
+**Reset to entry** returns to offset zero.
+
+A new session starts with the configured initial registers and memory. When starting
+partway through a shader, set any inputs required by the instructions you skipped.
+
+## Additional shader inputs
+
+- Open standalone Xbox `FSPX`, `XBCH`, and `FSSM` blobs directly.
+- Open little-endian AMDGPU ELF objects with GFX10.1 or GFX10.3 processor flags and
+  sized function symbols in executable sections. Functions with unresolved relocations
+  are skipped. Use `inspect --list` to see the available functions.
+- ELF and raw machine code currently use compute-stage, Wave32 defaults for analysis
+  and replay. Raw and Xbox streams use the Xbox opcode naming convention. ELF uses
+  its processor flags to select the opcode names.
+
+Opcode recognition, software execution, and recompilable HLSL have separate coverage.
+See [Execution and validation](docs/EXECUTION_AND_VALIDATION.md) for backend limits.
+
 ## CLI Usage
 
 ```powershell
@@ -54,7 +78,7 @@ cargo build --release
 .\target\release\gtavi-shader-decompiler.exe export-json "C:\path\to\XboxBvhBuilder.dll" --index 0 --out shader.json
 
 # RDNA2 software simulation, symbolic exploration, diffing, assembly, perf & capture replay
-.\target\release\gtavi-shader-decompiler.exe sim shader.rdna2 --max-steps 5000
+.\target\release\gtavi-shader-decompiler.exe sim shader.rdna2 --max-steps 5000 --start-offset 0x20
 .\target\release\gtavi-shader-decompiler.exe symbolic "C:\path\to\XboxBvhBuilder.dll" --index 0 --max-paths 16
 .\target\release\gtavi-shader-decompiler.exe diff "C:\path\to\XboxBvhBuilder.dll" --index-a 32 "C:\path\to\XboxBvhBuilder.dll" --index-b 31
 .\target\release\gtavi-shader-decompiler.exe assemble kernel.sp3 --out kernel.rdna2

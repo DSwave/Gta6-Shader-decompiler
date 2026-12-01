@@ -11,7 +11,6 @@ use crate::analysis::cfg::ControlFlowGraph;
 use crate::analysis::{analyze, is_console_or_special_opcode};
 use crate::container::{LoadedShader, ShaderBackend, collect_files, load_file, stage_short};
 use crate::export::SCHEMA_VERSION;
-use crate::isa::decode;
 use crate::pipeline::AuditSummaryRow;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,7 +356,7 @@ fn cache_root_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::temp_dir().into())
-        .map(|d| d.join("gtavi-shaderlab").join("audit-cache-v1"))
+        .map(|d| d.join("gtavi-shaderlab").join("audit-cache-v2"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -413,7 +412,7 @@ fn write_cache(
 
 fn analyze_lightweight(loaded: &LoadedShader) -> Option<(AuditSummaryRow, Vec<(String, usize)>)> {
     let insts = match loaded.backend {
-        ShaderBackend::NativeRdna2 => decode(&loaded.raw_code).ok()?,
+        ShaderBackend::NativeRdna2 => loaded.decode().ok()?,
         ShaderBackend::DxilBitcode { .. } => Vec::new(),
     };
     let cfg = ControlFlowGraph::build(&insts);
@@ -483,7 +482,7 @@ pub fn format_markdown(report: &AuditReport, top: usize) -> String {
     );
     let _ = writeln!(
         s,
-        "- **Instruction Coverage:** `{:.2}%` ({} decoded, {} unknown opcodes)",
+        "- **Opcode recognition:** `{:.2}%` ({} decoded, {} unknown opcodes)",
         report.instruction_coverage_pct,
         report.total_instructions_decoded,
         report.total_unknown_opcodes

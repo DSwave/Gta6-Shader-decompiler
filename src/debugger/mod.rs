@@ -85,6 +85,8 @@ pub struct DebugSyncView {
 pub struct ShaderDebugger {
     pub config: InterpConfig,
     pub interp: Interpreter,
+    start_offset: usize,
+    extra_entries: Vec<usize>,
     pub breakpoints: Vec<Breakpoint>,
     pub watchpoints: Vec<Watchpoint>,
     pub history: Vec<DebugSnapshot>,
@@ -105,6 +107,8 @@ impl ShaderDebugger {
         };
         Self {
             config,
+            start_offset: interp.state.pc_offset,
+            extra_entries: Vec::new(),
             interp,
             breakpoints: Vec::new(),
             watchpoints: Vec::new(),
@@ -185,12 +189,54 @@ impl ShaderDebugger {
         id
     }
 
+    pub fn start_offset(&self) -> usize {
+        self.start_offset
+    }
+
+    /// Reset to an instruction boundary using the configured initial registers and memory.
+    pub fn restart_at(&mut self, offset: usize) -> Result<(), InterpError> {
+        if !self.interp.off_to_idx.contains_key(&offset) {
+            return Err(InterpError::InvalidBranchTarget {
+                from_offset: self.interp.state.pc_offset,
+                target: offset,
+            });
+        }
+        self.start_offset = offset;
+        self.restart(None);
+        Ok(())
+    }
+
+    /// Add a separately known entry point, while checking for overlap with entry zero.
+    pub fn restart_from_code(
+        &mut self,
+        code: &[u8],
+        offset: usize,
+        target: crate::isa::GfxTarget,
+    ) -> Result<(), String> {
+        if !self.interp.off_to_idx.contains_key(&offset) {
+            let mut entries = Vec::with_capacity(self.extra_entries.len() + 2);
+            entries.extend([0, offset]);
+            entries.extend(&self.extra_entries);
+            let instructions = crate::isa::decode_entries_for(code, &entries, target)
+                .map_err(|error| error.to_string())?;
+            self.extra_entries.push(offset);
+            self.interp = Interpreter::new(instructions, &self.config);
+        }
+        self.restart_at(offset).map_err(|error| error.to_string())
+    }
+
     pub fn restart(&mut self, new_config: Option<InterpConfig>) {
         if let Some(cfg) = new_config {
             self.config = cfg;
         }
-        let insts = self.interp.instructions.clone();
-        self.interp = Interpreter::new(insts, &self.config);
+        self.interp.state = MachineState::from_config(&self.config);
+        self.interp.max_steps = self.config.max_steps;
+        if let Some(&index) = self.interp.off_to_idx.get(&self.start_offset) {
+            self.interp.state.pc_idx = index;
+            self.interp.state.pc_offset = self.start_offset;
+        } else {
+            self.interp.state.halted = true;
+        }
         self.history.clear();
         self.history.push(DebugSnapshot {
             step: 0,
@@ -208,12 +254,19 @@ impl ShaderDebugger {
     }
 
     pub fn step_forward(&mut self) -> StopReason {
-        // If we are rewound in history, replay forward cleanly from recorded snapshots first
+        // A replayed step still respects the current breakpoint and watchpoint set.
         if self.history_cursor + 1 < self.history.len() {
+            let previous = self.history_cursor;
             self.history_cursor += 1;
             self.interp.state = self.history[self.history_cursor].state.clone();
-            self.last_stop = if self.interp.state.halted {
+            let prev = &self.history[previous].state;
+            self.last_stop = if let Some(message) = self.check_watchpoints(prev, prev.mem_log.len())
+            {
+                StopReason::WatchpointHit(message)
+            } else if self.interp.state.halted {
                 StopReason::Halted
+            } else if let Some(message) = self.check_breakpoints(self.interp.state.pc_offset) {
+                StopReason::BreakpointHit(message)
             } else {
                 StopReason::Stepped
             };
@@ -249,7 +302,10 @@ impl ShaderDebugger {
                     StopReason::Stepped
                 }
             }
-            Err(e) => StopReason::Error(e),
+            Err(e) => {
+                self.interp.state = prev_state;
+                StopReason::Error(e)
+            }
         };
         self.last_stop = reason.clone();
         reason
@@ -266,6 +322,14 @@ impl ShaderDebugger {
     }
 
     pub fn run_until_break(&mut self) -> StopReason {
+        if !self.interp.state.halted
+            && !matches!(self.last_stop, StopReason::BreakpointHit(_))
+            && let Some(message) = self.check_breakpoints(self.interp.state.pc_offset)
+        {
+            self.last_stop = StopReason::BreakpointHit(message);
+            self.paused = true;
+            return self.last_stop.clone();
+        }
         self.paused = false;
         let max_batch = self.config.max_steps.max(1);
         for _ in 0..max_batch {
@@ -322,13 +386,13 @@ impl ShaderDebugger {
         let disasm_line = dec
             .disasm_line_offsets
             .iter()
-            .find(|&&(o, _)| o == off)
-            .map(|&(_, line)| line);
+            .find(|&&(_, o)| o == off)
+            .map(|&(line, _)| line);
         let ir_block = dec
             .cfg
             .blocks
             .iter()
-            .find(|b| off >= b.start_offset && off <= b.end_offset)
+            .find(|b| off >= b.start_offset && off < b.end_offset)
             .map(|b| b.id);
         let hlsl_line = dec
             .hlsl_readable

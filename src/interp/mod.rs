@@ -55,6 +55,12 @@ pub enum InterpError {
     RegisterOutOfRange(String),
 }
 
+fn offset_register(code: u8, offset: u8) -> Result<u8, InterpError> {
+    code.checked_add(offset).ok_or_else(|| {
+        InterpError::RegisterOutOfRange((u16::from(code) + u16::from(offset)).to_string())
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRegion {
     pub base: u64,
@@ -803,6 +809,18 @@ impl Interpreter {
                 self.write_scalar_dst_u64(dst, next_pc);
             }
             "s_setpc_b64" => return Ok(Some(s0_64 as usize)),
+            "s_swappc_b64" => {
+                self.write_scalar_dst_u64(dst, (offset + words_len * 4) as u64);
+                return Ok(Some(s0_64 as usize));
+            }
+            "s_call_b64" => {
+                self.write_scalar_dst_u64(dst, (offset + words_len * 4) as u64);
+                return Ok(Some(disp_target(
+                    offset,
+                    words_len,
+                    imm.unwrap_or_default(),
+                )));
+            }
             // SOP2
             "s_add_u32" => {
                 let (r, c) = s0.overflowing_add(s1);
@@ -1304,11 +1322,11 @@ impl Interpreter {
             return Ok(());
         };
         for w in 0..dwords {
-            let val = self
-                .state
-                .vmem
-                .read_u32(MemorySpace::ConstantBuffer, addr + (w as u64) * 4)?;
-            self.state.write_sgpr(code + w as u8, val);
+            let val = self.state.vmem.read_u32(
+                MemorySpace::ConstantBuffer,
+                addr.wrapping_add((w as u64) * 4),
+            )?;
+            self.state.write_sgpr(offset_register(code, w as u8)?, val);
         }
         self.state.mem_log.push(MemoryAccessEvent {
             step: self.state.steps,
@@ -1389,7 +1407,7 @@ impl Interpreter {
                 "ds_write_b64" => {
                     if let Some(Operand::Vector { reg, .. }) = data.first() {
                         let lo = self.state.read_vgpr(*reg, l)?;
-                        let hi = self.state.read_vgpr(reg + 1, l)?;
+                        let hi = self.state.read_vgpr(offset_register(*reg, 1)?, l)?;
                         lds_write_u32(&mut self.state.lds, base, lo)?;
                         lds_write_u32(&mut self.state.lds, base + 4, hi)?;
                     }
@@ -1401,7 +1419,7 @@ impl Interpreter {
                         if name == "ds_read2_b32" {
                             let hi =
                                 lds_read_u32(&self.state.lds, address + usize::from(offset1) * 4)?;
-                            self.state.write_vgpr(reg + 1, l, hi)?;
+                            self.state.write_vgpr(offset_register(reg, 1)?, l, hi)?;
                         }
                     }
                 }
@@ -1410,7 +1428,7 @@ impl Interpreter {
                     let hi = lds_read_u32(&self.state.lds, base + 4)?;
                     if let Some(Operand::Vector { reg, .. }) = dst {
                         self.state.write_vgpr(reg, l, lo)?;
-                        self.state.write_vgpr(reg + 1, l, hi)?;
+                        self.state.write_vgpr(offset_register(reg, 1)?, l, hi)?;
                     }
                 }
                 "ds_add_u32" | "ds_add_rtn_u32" => {
@@ -1462,7 +1480,7 @@ impl Interpreter {
                     .wrapping_add_signed(i64::from(offset))
             } else if let Operand::Vector { reg, .. } = addr_op {
                 let lo = u64::from(self.state.read_vgpr(reg, l)?);
-                let hi = u64::from(self.state.read_vgpr(reg + 1, l)?);
+                let hi = u64::from(self.state.read_vgpr(offset_register(reg, 1)?, l)?);
                 (lo | (hi << 32)).wrapping_add_signed(i64::from(offset))
             } else {
                 0
@@ -1486,10 +1504,10 @@ impl Interpreter {
                     let hi = self
                         .state
                         .vmem
-                        .read_u32(MemorySpace::GlobalVirtualAddress, va_base + 4)?;
+                        .read_u32(MemorySpace::GlobalVirtualAddress, va_base.wrapping_add(4))?;
                     if let Some(Operand::Vector { reg, .. }) = dst {
                         self.state.write_vgpr(reg, l, lo)?;
-                        self.state.write_vgpr(reg + 1, l, hi)?;
+                        self.state.write_vgpr(offset_register(reg, 1)?, l, hi)?;
                     }
                 }
                 "global_load_dwordx4" | "flat_load_dwordx4" => {
@@ -1497,9 +1515,9 @@ impl Interpreter {
                         for w in 0..4u8 {
                             let val = self.state.vmem.read_u32(
                                 MemorySpace::GlobalVirtualAddress,
-                                va_base + u64::from(w) * 4,
+                                va_base.wrapping_add(u64::from(w) * 4),
                             )?;
-                            self.state.write_vgpr(reg + w, l, val)?;
+                            self.state.write_vgpr(offset_register(reg, w)?, l, val)?;
                         }
                     }
                 }
@@ -1566,7 +1584,7 @@ impl Interpreter {
     ) -> Result<(), InterpError> {
         let base_va = if let Operand::Scalar { code, .. } = rsrc {
             let w0 = u64::from(self.state.read_sgpr(code));
-            let w1 = u64::from(self.state.read_sgpr(code + 1) & 0xFFFF);
+            let w1 = u64::from(self.state.read_sgpr(offset_register(code, 1)?) & 0xFFFF);
             w0 | (w1 << 32)
         } else {
             return Err(InterpError::UnsupportedInstruction {
@@ -1603,7 +1621,7 @@ impl Interpreter {
                                 .state
                                 .vmem
                                 .read_u32(MemorySpace::BufferSrvUav, full_va + u64::from(w) * 4)?;
-                            self.state.write_vgpr(reg + w, l, val)?;
+                            self.state.write_vgpr(offset_register(reg, w)?, l, val)?;
                         }
                     }
                 }
@@ -1619,7 +1637,7 @@ impl Interpreter {
                     let words = if name.ends_with("x2") { 2u8 } else { 4u8 };
                     if let Some(Operand::Vector { reg, .. }) = data {
                         for w in 0..words {
-                            let val = self.state.read_vgpr(reg + w, l)?;
+                            let val = self.state.read_vgpr(offset_register(reg, w)?, l)?;
                             self.state.vmem.write_u32(
                                 MemorySpace::BufferSrvUav,
                                 full_va + u64::from(w) * 4,

@@ -1,5 +1,6 @@
 pub mod dxbc;
 pub mod dxil;
+mod elf;
 pub mod metadata;
 pub mod native;
 
@@ -46,6 +47,7 @@ pub struct LoadedShader {
     pub container_offset: usize,
     pub program_index: usize,
     pub backend: ShaderBackend,
+    pub target: crate::isa::GfxTarget,
     pub metadata: DxbcMetadata,
     pub stage: HwStage,
     pub wave64: bool,
@@ -60,8 +62,14 @@ pub struct LoadedShader {
     pub raw_code: Vec<u8>,
 }
 
+impl LoadedShader {
+    pub fn decode(&self) -> Result<Vec<crate::isa::Instruction>, ShaderError> {
+        crate::isa::decode_entries_for(&self.raw_code, &[0], self.target)
+    }
+}
+
 /// Extracts all shaders contained inside `path` (supports `.dxbc`, `VSH1` cache blobs,
-/// raw PE binaries like `XboxBvhBuilder.dll` containing embedded DXBC chunks, or `.rdna2`/`.bin`).
+/// standalone Xbox native blobs, AMDGPU ELF, PE binaries like `XboxBvhBuilder.dll` containing embedded DXBC chunks, or `.rdna2`/`.bin`).
 pub fn load_file(path: &Path) -> Result<Vec<LoadedShader>, ShaderError> {
     let bytes = fs::read(path)?;
     load_bytes(&bytes, path)
@@ -74,6 +82,23 @@ pub fn load_bytes(bytes: &[u8], source_path: &Path) -> Result<Vec<LoadedShader>,
         .unwrap_or("shader")
         .to_owned();
 
+    if bytes.starts_with(b"\x7fELF") {
+        return elf::load(bytes, source_path, &file_stem);
+    }
+    if [b"FSPX", b"XBCH", b"FSSM"]
+        .iter()
+        .any(|magic| bytes.starts_with(*magic))
+    {
+        let programs = native_programs(bytes)?;
+        return Ok(loaded_native(
+            programs,
+            0,
+            source_path,
+            &file_stem,
+            DxbcMetadata::default(),
+            XboxContainerFacts::default(),
+        ));
+    }
     // Case 1: Direct DXBC or VSH1 cache wrapper ("VSH1" + u32 ver + u32 size + "DXBC...")
     if bytes.starts_with(b"DXBC") {
         return parse_dxbc_slice(bytes, 0, source_path, &file_stem, false);
@@ -81,7 +106,7 @@ pub fn load_bytes(bytes: &[u8], source_path: &Path) -> Result<Vec<LoadedShader>,
     if bytes.starts_with(b"VSH1")
         && bytes.len() > 16
         && let Some(pos) = bytes
-            .get(..64)
+            .get(..bytes.len().min(64))
             .and_then(|h| h.windows(4).position(|w| w == b"DXBC"))
     {
         return parse_dxbc_slice(&bytes[pos..], pos, source_path, &file_stem, true);
@@ -125,53 +150,72 @@ pub fn load_bytes(bytes: &[u8], source_path: &Path) -> Result<Vec<LoadedShader>,
     }
     if bytes.starts_with(b"MZ") {
         return Err(ShaderError::Malformed(
-            "PE binary contains no valid extractable DXBC, FSPX, or XDAT shader containers",
+            "PE binary contains no valid embedded DXBC shader containers",
         ));
     }
-    if bytes.starts_with(b"PK") || bytes.starts_with(b"\x7fELF") {
+    if bytes.starts_with(b"PK") {
         return Err(ShaderError::NotDxbc);
     }
 
-    // Case 3: Raw GFX10 machine code stream (must be multiple of 4 bytes and plausible RDNA2 stream)
-    if bytes.len() >= 4 && bytes.len() <= 2 * 1024 * 1024 && bytes.len().is_multiple_of(4) {
-        let is_raw_ext = source_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "rdna2" | "gfx10" | "isa" | "sp3"
-                )
-            });
-        let valid_stream = crate::isa::decode(bytes).is_ok_and(|insts| {
-            !insts.is_empty()
-                && (is_raw_ext || insts.last().is_some_and(|i| i.name() == Some("s_endpgm")))
+    let is_raw_ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "rdna2" | "gfx10" | "isa" | "sp3"
+            )
         });
-        if is_raw_ext || valid_stream {
-            return Ok(vec![LoadedShader {
-                id: format!("{file_stem}@raw"),
-                display_name: file_stem,
-                source_path: source_path.to_path_buf(),
-                container_offset: 0,
-                program_index: 0,
-                backend: ShaderBackend::NativeRdna2,
-                metadata: DxbcMetadata::default(),
-                stage: HwStage::Cs,
-                wave64: false,
-                vgprs: 64,
-                sgprs: 32,
-                lds_bytes: 0,
-                cs_threads: None,
-                user_sgprs: None,
-                is_spilled_user_data: false,
-                xbox_facts: XboxContainerFacts::default(),
-                native: None,
-                raw_code: bytes.to_vec(),
-            }]);
+    if is_raw_ext && (bytes.is_empty() || bytes.len() > 2 * 1024 * 1024) {
+        return Err(ShaderError::Malformed(
+            "raw shader code is empty or exceeds 2 MiB",
+        ));
+    }
+    if is_raw_ext
+        || (bytes.len() >= 4 && bytes.len() <= 2 * 1024 * 1024 && bytes.len().is_multiple_of(4))
+    {
+        match crate::isa::decode(bytes) {
+            Ok(insts)
+                if is_raw_ext || insts.last().is_some_and(|i| i.name() == Some("s_endpgm")) =>
+            {
+                return Ok(vec![raw_program(source_path, file_stem, 0, 0, bytes)]);
+            }
+            Err(error) if is_raw_ext => return Err(error),
+            _ => {}
         }
     }
 
     Err(ShaderError::NotDxbc)
+}
+
+fn raw_program(
+    path: &Path,
+    label: String,
+    offset: usize,
+    index: usize,
+    bytes: &[u8],
+) -> LoadedShader {
+    LoadedShader {
+        id: format!("{}@{offset:#x}#{index}", path.display()),
+        display_name: label,
+        source_path: path.to_path_buf(),
+        container_offset: offset,
+        program_index: index,
+        backend: ShaderBackend::NativeRdna2,
+        target: Default::default(),
+        metadata: DxbcMetadata::default(),
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 256,
+        sgprs: 106,
+        lds_bytes: 0,
+        cs_threads: None,
+        user_sgprs: None,
+        is_spilled_user_data: false,
+        xbox_facts: XboxContainerFacts::default(),
+        native: None,
+        raw_code: bytes.to_vec(),
+    }
 }
 
 fn parse_dxbc_slice(
@@ -212,6 +256,7 @@ fn parse_dxbc_slice(
             source_path: source_path.to_path_buf(),
             container_offset,
             program_index: 0,
+            target: Default::default(),
             backend: ShaderBackend::DxilBitcode {
                 sm_major: dxil.shader_model.0,
                 sm_minor: dxil.shader_model.1,
@@ -232,6 +277,24 @@ fn parse_dxbc_slice(
         }]);
     }
 
+    Ok(loaded_native(
+        progs,
+        container_offset,
+        source_path,
+        base_label,
+        meta,
+        xbox_facts,
+    ))
+}
+
+fn loaded_native(
+    progs: Vec<NativeProgram>,
+    container_offset: usize,
+    source_path: &Path,
+    base_label: &str,
+    meta: DxbcMetadata,
+    xbox_facts: XboxContainerFacts,
+) -> Vec<LoadedShader> {
     let mut out = Vec::with_capacity(progs.len());
     for (pidx, np) in progs.into_iter().enumerate() {
         let label = meta
@@ -275,6 +338,7 @@ fn parse_dxbc_slice(
             container_offset,
             program_index: pidx,
             backend: ShaderBackend::NativeRdna2,
+            target: Default::default(),
             metadata: meta.clone(),
             stage: np.stage,
             wave64: np.wave64,
@@ -289,7 +353,7 @@ fn parse_dxbc_slice(
             native: Some(np),
         });
     }
-    Ok(out)
+    out
 }
 
 fn collect_xbox_facts(container: &Container<'_>, is_vsh1_wrapper: bool) -> XboxContainerFacts {
@@ -372,16 +436,24 @@ pub fn stage_full(stage: HwStage) -> &'static str {
 /// Recursively collects shader files under `root` up to `limit` files.
 pub fn collect_files(root: &Path, limit: Option<usize>) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if limit == Some(0) {
+        return out;
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             let p = entry.path();
-            if p.is_dir() {
+            if kind.is_dir() {
                 stack.push(p);
-            } else if p.is_file() {
+            } else if kind.is_file() {
                 out.push(p);
                 if limit.is_some_and(|l| out.len() >= l) {
                     return out;

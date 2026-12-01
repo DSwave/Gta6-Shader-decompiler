@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::isa::{Encoding, Fields, Instruction};
+use crate::isa::{Encoding, Fields, Flow, Instruction, control};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeKind {
@@ -9,6 +9,7 @@ pub enum EdgeKind {
     Unconditional,
     CondTaken,
     CondNotTaken,
+    Call,
 }
 
 #[derive(Debug, Clone)]
@@ -66,15 +67,31 @@ impl ControlFlowGraph {
         let mut leaders: BTreeSet<usize> = BTreeSet::new();
         leaders.insert(0);
 
-        for (i, inst) in insts.iter().enumerate() {
-            if let Some(target_off) = branch_target_offset(inst) {
-                if let Some(&tidx) = off_to_idx.get(&target_off) {
-                    leaders.insert(tidx);
-                }
-                if i + 1 < insts.len() {
-                    leaders.insert(i + 1);
-                }
-            } else if is_block_ender(inst) && i + 1 < insts.len() {
+        let end = insts
+            .last()
+            .map_or(0, |inst| inst.offset + inst.words.len() * 4);
+        let flows: Vec<_> = insts
+            .iter()
+            .map(|inst| {
+                control(inst, end, |offset| {
+                    insts
+                        .partition_point(|prev| prev.offset < offset)
+                        .checked_sub(1)
+                        .map(|i| &insts[i])
+                })
+                .unwrap_or(Flow::Stop)
+            })
+            .collect();
+
+        for (i, (&flow, inst)) in flows.iter().zip(insts).enumerate() {
+            if let Flow::Jump(target) | Flow::Branch(target) | Flow::Call(target) = flow
+                && let Some(&target_index) = off_to_idx.get(&target)
+            {
+                leaders.insert(target_index);
+            }
+            if let Some(next) = insts.get(i + 1)
+                && (flow != Flow::Next || inst.offset + 4 * inst.words.len() != next.offset)
+            {
                 leaders.insert(i + 1);
             }
         }
@@ -116,46 +133,37 @@ impl ControlFlowGraph {
             });
         }
 
-        // Wire edges
-        for bid in 0..blocks.len() {
-            let last_i = *blocks[bid].inst_indices.last().unwrap();
+        // A decoded list can contain gaps and multiple entries.
+        for block in &mut blocks {
+            let last_i = *block.inst_indices.last().unwrap();
             let last = &insts[last_i];
-            if let Some(target_off) = branch_target_offset(last) {
-                let target_blk = off_to_idx
-                    .get(&target_off)
-                    .and_then(|ti| idx_to_block.get(ti))
-                    .copied();
-                if is_unconditional_branch(last) {
-                    if let Some(tb) = target_blk {
-                        blocks[bid].succs.push(CfgEdge {
-                            to: tb,
-                            kind: EdgeKind::Unconditional,
-                            is_backedge: false,
-                        });
-                    }
-                } else {
-                    // Conditional branch: taken + fallthrough
-                    if let Some(tb) = target_blk {
-                        blocks[bid].succs.push(CfgEdge {
-                            to: tb,
-                            kind: EdgeKind::CondTaken,
-                            is_backedge: false,
-                        });
-                    }
-                    if bid + 1 < blocks.len() && !target_blk.is_some_and(|tb| tb == bid + 1) {
-                        blocks[bid].succs.push(CfgEdge {
-                            to: bid + 1,
-                            kind: EdgeKind::CondNotTaken,
-                            is_backedge: false,
-                        });
-                    }
+            let next_offset = last.offset + 4 * last.words.len();
+            let mut add_edge = |offset, kind| {
+                if let Some(&index) = off_to_idx.get(&offset)
+                    && let Some(&to) = idx_to_block.get(&index)
+                {
+                    block.succs.push(CfgEdge {
+                        to,
+                        kind,
+                        is_backedge: false,
+                    });
                 }
-            } else if !is_stop_inst(last) && bid + 1 < blocks.len() {
-                blocks[bid].succs.push(CfgEdge {
-                    to: bid + 1,
-                    kind: EdgeKind::Fallthrough,
-                    is_backedge: false,
-                });
+            };
+            match flows[last_i] {
+                Flow::Next => add_edge(next_offset, EdgeKind::Fallthrough),
+                Flow::Stop => {}
+                Flow::Jump(target) => add_edge(target, EdgeKind::Unconditional),
+                Flow::Call(target) => {
+                    add_edge(target, EdgeKind::Call);
+                    add_edge(next_offset, EdgeKind::Fallthrough);
+                }
+                Flow::Branch(target) if target == next_offset => {
+                    add_edge(target, EdgeKind::Fallthrough)
+                }
+                Flow::Branch(target) => {
+                    add_edge(target, EdgeKind::CondTaken);
+                    add_edge(next_offset, EdgeKind::CondNotTaken);
+                }
             }
         }
 
@@ -279,6 +287,7 @@ impl ControlFlowGraph {
                         EdgeKind::CondNotTaken => "F",
                         EdgeKind::Unconditional => "jmp",
                         EdgeKind::Fallthrough => "next",
+                        EdgeKind::Call => "call",
                     }
                 };
                 let _ = writeln!(out, "  B{} -->|{tag}| B{}", b.id, e.to);
@@ -306,23 +315,6 @@ pub fn branch_target_offset(inst: &Instruction) -> Option<usize> {
     let delta = (imm as i16 as isize) * 4;
     let next = (inst.offset + 4) as isize;
     usize::try_from(next + delta).ok()
-}
-
-fn is_unconditional_branch(inst: &Instruction) -> bool {
-    inst.name() == Some("s_branch")
-}
-
-fn is_stop_inst(inst: &Instruction) -> bool {
-    inst.name().is_some_and(|n| {
-        matches!(
-            n,
-            "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_setpc_b64"
-        )
-    })
-}
-
-fn is_block_ender(inst: &Instruction) -> bool {
-    is_stop_inst(inst) || branch_target_offset(inst).is_some()
 }
 
 fn branch_condition_name(name: &str) -> Option<&'static str> {

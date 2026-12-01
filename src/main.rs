@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use gtavi_shader_decompiler::asm::assemble;
 use gtavi_shader_decompiler::audit::{compare_audits, format_markdown, run_audit_with_options};
-use gtavi_shader_decompiler::container::{load_file, stage_short};
+use gtavi_shader_decompiler::container::{LoadedShader, ShaderBackend, load_file, stage_short};
 use gtavi_shader_decompiler::db::{ResearchDatabase, default_db_path};
 use gtavi_shader_decompiler::decompiler::DecompileMode;
 use gtavi_shader_decompiler::diff::diff_shaders;
@@ -178,6 +178,9 @@ enum Cmd {
         index: usize,
         #[arg(long, default_value_t = 10000)]
         max_steps: usize,
+        /// Initial byte offset. Accepts decimal or 0x-prefixed hexadecimal.
+        #[arg(long, default_value_t = 0, value_parser = parse_offset)]
+        start_offset: usize,
     },
     /// Run bounded symbolic exploration & constant-output detection on SSA IR
     Symbolic {
@@ -244,17 +247,22 @@ enum CompileTarget {
     Spirv,
 }
 
-fn load_decompiled(
-    path: &Path,
-    index: usize,
-    verify_dxc: bool,
-) -> Result<(usize, DecompiledShader), String> {
+fn load_selected(path: &Path, index: usize) -> Result<(usize, LoadedShader), String> {
     let progs = load_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let total = progs.len();
     let target = progs
         .into_iter()
         .nth(index)
         .ok_or_else(|| format!("program index {index} out of range (found {total})"))?;
+    Ok((total, target))
+}
+
+fn load_decompiled(
+    path: &Path,
+    index: usize,
+    verify_dxc: bool,
+) -> Result<(usize, DecompiledShader), String> {
+    let (total, target) = load_selected(path, index)?;
     let dec = DecompiledShader::from_loaded_with_options(target, verify_dxc)
         .map_err(|e| format!("decode failed: {e}"))?;
     Ok((total, dec))
@@ -458,9 +466,13 @@ fn main() {
             path,
             index,
             max_steps,
-        }) => load_decompiled(&path, index, false).and_then(|(_, dec)| {
+            start_offset,
+        }) => load_selected(&path, index).and_then(|(_, loaded)| {
+            if loaded.backend != ShaderBackend::NativeRdna2 {
+                return Err("software simulation requires native RDNA2 instructions".into());
+            }
             let cfg = InterpConfig {
-                wave_width: if dec.loaded.wave64 {
+                wave_width: if loaded.wave64 {
                     WaveWidth::Wave64
                 } else {
                     WaveWidth::Wave32
@@ -468,7 +480,11 @@ fn main() {
                 max_steps,
                 ..Default::default()
             };
-            let mut interp = Interpreter::new(dec.instructions.clone(), &cfg);
+            let instructions = gtavi_shader_decompiler::isa::decode_entries_for(&loaded.raw_code, &[0, start_offset], loaded.target)
+                .map_err(|error| error.to_string())?;
+            let mut interp = Interpreter::new(instructions, &cfg);
+            interp.state.pc_offset = start_offset;
+            interp.state.pc_idx = interp.off_to_idx[&start_offset];
             let sum = interp.run().map_err(|e| e.to_string())?;
             println!(
                 "Software RDNA2 Simulation halted={} steps={} exec={:#x} vcc={:#x} scc={} exports={} mem_ops={}",
@@ -669,4 +685,13 @@ fn read_bounded_json<T: serde::de::DeserializeOwned>(
         ));
     }
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+fn parse_offset(text: &str) -> Result<usize, String> {
+    let result = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        usize::from_str_radix(hex, 16)
+    } else {
+        text.parse()
+    };
+    result.map_err(|error| error.to_string())
 }

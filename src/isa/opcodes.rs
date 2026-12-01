@@ -711,6 +711,9 @@ pub(crate) const VOP3: &[(u16, &str)] = &[
     (0x176, "v_mad_u64_u32"),
     (0x177, "v_mad_i64_i32"),
     (0x178, "v_xor3_b32"),
+    (0x200, "v_interp_p1_f32"),
+    (0x201, "v_interp_p2_f32"),
+    (0x202, "v_interp_mov_f32"),
     (0x2ff, "v_lshlrev_b64"),
     (0x300, "v_lshrrev_b64"),
     (0x301, "v_ashrrev_i64"),
@@ -1151,6 +1154,7 @@ pub(super) const MIMG: &[(u16, &str)] = &[
     (0x05e, "image_gather4_c_b_cl_o"),
     (0x05f, "image_gather4_c_lz_o"),
     (0x060, "image_get_lod"),
+    (0x061, "image_gather4h"),
     (0x068, "image_sample_cd"),
     (0x069, "image_sample_cd_cl"),
     (0x06a, "image_sample_c_cd"),
@@ -1170,6 +1174,10 @@ pub(super) const MIMG: &[(u16, &str)] = &[
     (0x0bb, "image_sample_c_d_cl_o_g16"),
     (0x0e6, "image_bvh_intersect_ray"),
     (0x0e7, "image_bvh64_intersect_ray"),
+    (0x0e8, "image_sample_cd_g16"),
+    (0x0e9, "image_sample_cd_cl_g16"),
+    (0x0ea, "image_sample_c_cd_g16"),
+    (0x0eb, "image_sample_c_cd_cl_g16"),
 ];
 
 pub(super) const FLAT: &[(u16, &str)] = &[

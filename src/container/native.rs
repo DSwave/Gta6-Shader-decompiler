@@ -489,6 +489,12 @@ pub struct UsedResource {
 /// ([`fspx_program`]), or in a part of ours that holds a program a title
 /// passed as loose pieces ([`crate::pieces`]); empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+    if part.starts_with(b"XBCH") {
+        return programs(&unpack(part)?);
+    }
+    if part.starts_with(b"FSSM") {
+        return programs(part);
+    }
     if part.starts_with(b"FSPX") {
         return Ok(vec![fspx_program(part)?]);
     }
@@ -1078,6 +1084,25 @@ mod tests {
         out.extend_from_slice(&(unpacked.len() as u64).to_le_bytes());
         out.extend_from_slice(stream);
         out
+    }
+
+    #[test]
+    fn standalone_xbox_blobs_load_through_container_entry_point() {
+        let unpacked = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let packed = xbch(&unpacked);
+        for blob in [&unpacked, &packed] {
+            let shaders =
+                crate::container::load_bytes(blob, std::path::Path::new("shader.bin")).unwrap();
+            assert_eq!(shaders.len(), 1);
+            assert_eq!(shaders[0].stage, HwStage::Vs);
+            assert_eq!(shaders[0].raw_code, VS_CODE);
+        }
+        let blob = fspx_part(true, &record(0x43, 0, 0, [0; 3], [0; 3]), 3);
+        let shaders =
+            crate::container::load_bytes(&blob, std::path::Path::new("shader.bin")).unwrap();
+        assert_eq!(shaders.len(), 1);
+        assert_eq!(shaders[0].cs_threads, Some([8, 4, 2]));
+        assert_eq!(shaders[0].raw_code.len(), 12);
     }
 
     /// `DXIL` part data: program header, XDAT index, then the blobs.

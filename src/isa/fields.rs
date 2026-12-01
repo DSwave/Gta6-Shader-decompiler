@@ -569,6 +569,7 @@ impl Instruction {
                     0x000..0x100 => 2,
                     0x100..0x140 => 2 + usize::from(carry_in),
                     0x180..0x200 => 1,
+                    0x200..=0x202 => 2,
                     _ if VOP3_TWO_SOURCES.contains(&name) => 2,
                     _ => 3,
                 };
@@ -581,6 +582,8 @@ impl Instruction {
                                 chan: (code >> 6 & 3) as u8,
                                 high: code >> 8 & 1 == 1,
                             }
+                        } else if i == 1 && name == "v_interp_mov_f32" {
+                            Operand::Const((code & 3) as u8)
                         } else if i == 2 && carry_in {
                             source(code, lanes, w(2))
                         } else {
@@ -822,9 +825,11 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+    let grads_per_direction = if a16 || name.ends_with("_g16") {
+        derivs.div_ceil(2)
     } else {
-        whole + 2 * derivs + packed
-    }
+        derivs
+    };
+    let other = if a16 { packed.div_ceil(2) } else { packed };
+    whole + 2 * grads_per_direction + other
 }
