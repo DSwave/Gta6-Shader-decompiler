@@ -11,7 +11,12 @@ use thiserror::Error;
 
 use crate::ir::MemorySpace;
 use crate::isa::Instruction;
-use crate::isa::fields::{Fields, NULL, Operand, Valu};
+use crate::isa::fields::{Fields, NULL, Operand};
+
+mod mem;
+#[cfg(test)]
+mod tests;
+mod valu;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WaveWidth {
@@ -115,6 +120,62 @@ impl VirtualGpuMemory {
         } else {
             None
         }
+    }
+
+    /// `bytes` (1 to 8) little-endian bytes at `addr`.
+    pub fn read_bytes(
+        &self,
+        space: MemorySpace,
+        addr: u64,
+        bytes: usize,
+    ) -> Result<u64, InterpError> {
+        let reg =
+            self.find_region(addr, bytes)
+                .ok_or_else(|| InterpError::InvalidMemoryAccess {
+                    space,
+                    op: "read".into(),
+                    addr,
+                    bytes,
+                    reason: "unmapped or out-of-bounds virtual address".into(),
+                })?;
+        let off = (addr - reg.base) as usize;
+        Ok(reg.data[off..off + bytes]
+            .iter()
+            .rev()
+            .fold(0u64, |a, &b| a << 8 | u64::from(b)))
+    }
+
+    /// Writes the low `bytes` (1 to 8) bytes of `val` at `addr`.
+    pub fn write_bytes(
+        &mut self,
+        space: MemorySpace,
+        addr: u64,
+        bytes: usize,
+        val: u64,
+    ) -> Result<(), InterpError> {
+        let reg =
+            self.find_region_mut(addr, bytes)
+                .ok_or_else(|| InterpError::InvalidMemoryAccess {
+                    space,
+                    op: "write".into(),
+                    addr,
+                    bytes,
+                    reason: "unmapped or out-of-bounds virtual address".into(),
+                })?;
+        if !reg.writable {
+            return Err(InterpError::InvalidMemoryAccess {
+                space,
+                op: "write".into(),
+                addr,
+                bytes,
+                reason: format!("region '{}' is read-only", reg.label),
+            });
+        }
+        let off = (addr - reg.base) as usize;
+        for (i, b) in reg.data[off..off + bytes].iter_mut().enumerate() {
+            *b = (val >> (8 * i)) as u8;
+        }
+        Ok(())
     }
 
     pub fn read_u32(&self, space: MemorySpace, addr: u64) -> Result<u32, InterpError> {
@@ -459,16 +520,23 @@ impl Interpreter {
 
         self.state.steps += 1;
         let fields = inst.fields(self.state.wave_width == WaveWidth::Wave64);
+        let packed = inst.encoding == crate::isa::Encoding::Vop3p;
         let mut jump_target: Option<usize> = None;
 
         match &fields {
             Fields::Sopp { imm } => match name {
-                "s_endpgm" => {
+                "s_endpgm" | "s_endpgm_ordered_ps_done" => {
                     self.state.halted = true;
                 }
+                // Scheduling, cache and trace hints: nothing this model sees.
                 "s_nop" | "s_waitcnt" | "s_waitcnt_vscnt" | "s_waitcnt_vmcnt"
                 | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_waitcnt_depctr" | "s_barrier"
-                | "s_clause" => {}
+                | "s_clause" | "s_setprio" | "s_sleep" | "s_icache_inv" | "s_inst_prefetch"
+                | "s_ttracedata" | "s_ttracedata_imm" | "s_code_end" | "s_wait_idle" => {}
+                // The model rounds to nearest even and keeps denormals: a mode
+                // change is a no-op only when it selects exactly that.
+                "s_round_mode" if *imm == 0 => {}
+                "s_denorm_mode" if *imm & 0xF == 0xF => {}
                 "s_branch" => {
                     let target = disp_target(executed_offset, words_len, *imm);
                     self.state.branch_history.push(BranchRecord {
@@ -516,7 +584,7 @@ impl Interpreter {
                 jump_target = self.exec_sop(name, executed_offset, words_len, *dst, src, *imm)?;
             }
             Fields::Valu(v) => {
-                self.exec_valu(name, executed_offset, v)?;
+                self.exec_valu(name, executed_offset, v, packed)?;
             }
             Fields::Smem {
                 data,
@@ -573,12 +641,10 @@ impl Interpreter {
                 tfe,
                 cache,
             } => {
-                if *idxen || *tfe || *lds || format.is_some() {
+                if *tfe || *lds || format.is_some() {
                     return Err(InterpError::UnsupportedInstruction {
                         offset: executed_offset,
-                        mnemonic: format!(
-                            "{name} with unsupported buffer addressing, return, or format"
-                        ),
+                        mnemonic: format!("{name} with tfe, LDS return, or a typed format"),
                     });
                 }
                 self.exec_buffer(
@@ -590,11 +656,16 @@ impl Interpreter {
                     *soffset,
                     *offset,
                     *offen,
+                    *idxen,
                     cache.glc,
                 )?;
             }
             Fields::Exp {
-                target, src, done, ..
+                target,
+                src,
+                done,
+                compr,
+                ..
             } => {
                 let lanes = self.state.wave_width.lane_count();
                 for lane in 0..lanes {
@@ -604,7 +675,13 @@ impl Interpreter {
                     let mut rgba = [0.0f32; 4];
                     for (ci, slot) in src.iter().enumerate() {
                         if let Some(op) = slot {
-                            rgba[ci] = f32::from_bits(self.eval_operand_lane(op, lane)?);
+                            let x = self.eval_operand_lane(op, lane)?;
+                            // Compressed exports carry two f16 channels per VGPR.
+                            rgba[ci] = if *compr {
+                                valu::f16_to_f32((x >> (16 * (ci & 1))) as u16)
+                            } else {
+                                f32::from_bits(x)
+                            };
                         }
                     }
                     self.state.exports.push(ExportRecord {
@@ -649,55 +726,61 @@ impl Interpreter {
         })
     }
 
-    fn eval_scalar_operand_u32(&self, op: &Operand) -> u32 {
-        match *op {
-            Operand::Scalar { code, .. } => self.state.read_sgpr(code),
-            Operand::Const(c) => {
-                inline_const_u32(c, self.state.scc, self.state.vcc, self.state.exec)
+    /// An inline constant, or an error for the codes this model has no value
+    /// for (apertures, `lds_direct`, reserved codes).
+    fn inline_const(&self, c: u8) -> Result<u32, InterpError> {
+        inline_const_u32(c, self.state.scc, self.state.vcc, self.state.exec).ok_or_else(|| {
+            InterpError::UnsupportedInstruction {
+                offset: self.state.pc_offset,
+                mnemonic: format!("source operand code {c}"),
             }
-            Operand::Literal(l) => l,
-            _ => 0,
-        }
+        })
     }
 
-    fn eval_scalar_operand_u64(&self, op: &Operand) -> u64 {
-        match *op {
-            Operand::Scalar { code, .. } => self.state.read_sgpr_u64(code),
-            Operand::Const(c) => {
-                let v = inline_const_u32(c, self.state.scc, self.state.vcc, self.state.exec);
-                if (193..=208).contains(&c) {
-                    (v as i32 as i64) as u64
-                } else {
-                    u64::from(v)
-                }
+    fn eval_scalar_operand_u32(&self, op: &Operand) -> Result<u32, InterpError> {
+        Ok(match *op {
+            Operand::Scalar { code, .. } => self.state.read_sgpr(code),
+            Operand::Const(c) => self.inline_const(c)?,
+            Operand::Literal(l) => l,
+            _ => {
+                return Err(InterpError::UnsupportedInstruction {
+                    offset: self.state.pc_offset,
+                    mnemonic: format!("scalar read of {op:?}"),
+                });
             }
+        })
+    }
+
+    /// A 64-bit scalar source: inline integers sign-extend, inline floats are
+    /// f64 bits, a literal is zero-extended.
+    fn eval_scalar_operand_u64(&self, op: &Operand) -> Result<u64, InterpError> {
+        Ok(match *op {
+            Operand::Scalar { code, .. } => self.state.read_sgpr_u64(code),
+            Operand::Const(c @ 240..=248) => valu::inline_f64(c),
+            Operand::Const(c) => self.inline_const(c)? as i32 as i64 as u64,
             Operand::Literal(l) => u64::from(l),
-            _ => 0,
-        }
+            _ => {
+                return Err(InterpError::UnsupportedInstruction {
+                    offset: self.state.pc_offset,
+                    mnemonic: format!("scalar read of {op:?}"),
+                });
+            }
+        })
     }
 
     fn eval_operand_lane(&self, op: &Operand, lane: u32) -> Result<u32, InterpError> {
         Ok(match *op {
             Operand::Vector { reg, .. } => self.state.read_vgpr(reg, lane)?,
             Operand::Scalar { code, .. } => self.state.read_sgpr(code),
-            Operand::Const(c) => {
-                inline_const_u32(c, self.state.scc, self.state.vcc, self.state.exec)
-            }
+            Operand::Const(c) => self.inline_const(c)?,
             Operand::Literal(l) => l,
-            Operand::Attr { .. } => 0,
+            Operand::Attr { .. } => {
+                return Err(InterpError::UnsupportedInstruction {
+                    offset: self.state.pc_offset,
+                    mnemonic: "attribute source".into(),
+                });
+            }
         })
-    }
-
-    fn eval_valu_src_f32(&self, v: &Valu, idx: usize, lane: u32) -> Result<f32, InterpError> {
-        let bits = self.eval_operand_lane(&v.src[idx], lane)?;
-        let mut f = f32::from_bits(bits);
-        if (v.abs & (1 << idx)) != 0 {
-            f = f.abs();
-        }
-        if (v.neg & (1 << idx)) != 0 {
-            f = -f;
-        }
-        Ok(f)
     }
 
     fn write_scalar_dst(&mut self, dst: Option<Operand>, val: u32) {
@@ -725,22 +808,23 @@ impl Interpreter {
         src: &[Operand],
         imm: Option<u16>,
     ) -> Result<Option<usize>, InterpError> {
-        let s0 = src
-            .first()
-            .map(|o| self.eval_scalar_operand_u32(o))
-            .unwrap_or(0);
-        let s1 = src
-            .get(1)
-            .map(|o| self.eval_scalar_operand_u32(o))
-            .unwrap_or(0);
-        let s0_64 = src
-            .first()
-            .map(|o| self.eval_scalar_operand_u64(o))
-            .unwrap_or(0);
-        let s1_64 = src
-            .get(1)
-            .map(|o| self.eval_scalar_operand_u64(o))
-            .unwrap_or(0);
+        // Sources are read in the width the opcode gives them (64-bit ones
+        // take f64 inline constants), so a 64-bit read never runs past s105.
+        let read = |i: usize, w: bool| -> Result<(u32, u64), InterpError> {
+            match src.get(i) {
+                None => Ok((0, 0)),
+                Some(o) if w => {
+                    let x = self.eval_scalar_operand_u64(o)?;
+                    Ok((x as u32, x))
+                }
+                Some(o) => {
+                    let x = self.eval_scalar_operand_u32(o)?;
+                    Ok((x, u64::from(x)))
+                }
+            }
+        };
+        let (s0, s0_64) = read(0, sop_src_is_64(name, 0))?;
+        let (s1, s1_64) = read(1, sop_src_is_64(name, 1))?;
         let simm16 = imm.unwrap_or(0) as i16 as i32;
 
         match name {
@@ -780,29 +864,39 @@ impl Interpreter {
                 };
                 self.write_scalar_dst(dst, r);
             }
-            "s_and_saveexec_b32" | "s_and_saveexec_b64" => {
-                let prev = self.state.exec;
-                self.write_scalar_dst_u64(dst, prev);
-                self.state.exec = (prev & s0_64) & self.state.wave_width.full_mask();
-                self.state.scc = self.state.exec != 0;
-            }
-            "s_or_saveexec_b32" | "s_or_saveexec_b64" => {
-                let prev = self.state.exec;
-                self.write_scalar_dst_u64(dst, prev);
-                self.state.exec = (prev | s0_64) & self.state.wave_width.full_mask();
-                self.state.scc = self.state.exec != 0;
-            }
-            "s_xor_saveexec_b32" | "s_xor_saveexec_b64" => {
-                let prev = self.state.exec;
-                self.write_scalar_dst_u64(dst, prev);
-                self.state.exec = (prev ^ s0_64) & self.state.wave_width.full_mask();
-                self.state.scc = self.state.exec != 0;
-            }
-            "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64" => {
-                let prev = self.state.exec;
-                self.write_scalar_dst_u64(dst, prev);
-                self.state.exec = (s0_64 & !prev) & self.state.wave_width.full_mask();
-                self.state.scc = self.state.exec != 0;
+            n if n.contains("_saveexec_b") || n.contains("_wrexec_b") => {
+                // D = EXEC (saveexec) or the new EXEC (wrexec); EXEC = op(S0, EXEC).
+                // The _b32 forms work on exec_lo.
+                let b32 = n.ends_with("_b32");
+                let low = if b32 { 0xFFFF_FFFF } else { u64::MAX };
+                let (s, e) = (s0_64 & low, self.state.exec & low);
+                let op = n.split('_').nth(1).unwrap_or_default();
+                let r = match op {
+                    "and" => s & e,
+                    "or" => s | e,
+                    "xor" => s ^ e,
+                    "andn2" => s & !e,
+                    "orn2" => s | !e,
+                    "nand" => !(s & e),
+                    "nor" => !(s | e),
+                    "xnor" => !(s ^ e),
+                    "andn1" => !s & e,
+                    "orn1" => !s | e,
+                    _ => {
+                        return Err(InterpError::UnsupportedInstruction {
+                            offset,
+                            mnemonic: name.to_owned(),
+                        });
+                    }
+                } & low;
+                let saved = if n.contains("_wrexec_") { r } else { e };
+                self.state.exec = (self.state.exec & !low | r) & self.state.wave_width.full_mask();
+                if b32 {
+                    self.write_scalar_dst(dst, saved as u32);
+                } else {
+                    self.write_scalar_dst_u64(dst, saved);
+                }
+                self.state.scc = self.state.exec & low != 0;
             }
             "s_getpc_b64" => {
                 let next_pc = (offset + words_len * 4) as u64;
@@ -970,19 +1064,28 @@ impl Interpreter {
                 }
             }
             "s_addk_i32" => {
-                let d_val = dst.map(|d| self.eval_scalar_operand_u32(&d)).unwrap_or(0);
+                let d_val = dst
+                    .map(|d| self.eval_scalar_operand_u32(&d))
+                    .transpose()?
+                    .unwrap_or(0);
                 let (r, ov) = (d_val as i32).overflowing_add(simm16);
                 self.write_scalar_dst(dst, r as u32);
                 self.state.scc = ov;
             }
             "s_mulk_i32" => {
-                let d_val = dst.map(|d| self.eval_scalar_operand_u32(&d)).unwrap_or(0);
+                let d_val = dst
+                    .map(|d| self.eval_scalar_operand_u32(&d))
+                    .transpose()?
+                    .unwrap_or(0);
                 self.write_scalar_dst(dst, (d_val as i32).wrapping_mul(simm16) as u32);
             }
             "s_cmpk_eq_i32" | "s_cmpk_lg_i32" | "s_cmpk_gt_i32" | "s_cmpk_ge_i32"
             | "s_cmpk_lt_i32" | "s_cmpk_le_i32" | "s_cmpk_eq_u32" | "s_cmpk_lg_u32"
             | "s_cmpk_gt_u32" | "s_cmpk_ge_u32" | "s_cmpk_lt_u32" | "s_cmpk_le_u32" => {
-                let lhs = dst.map(|d| self.eval_scalar_operand_u32(&d)).unwrap_or(0);
+                let lhs = dst
+                    .map(|d| self.eval_scalar_operand_u32(&d))
+                    .transpose()?
+                    .unwrap_or(0);
                 let rhs = if name.ends_with("_u32") {
                     u32::from(imm.unwrap_or(0))
                 } else {
@@ -998,6 +1101,237 @@ impl Interpreter {
             }
             "s_bitcmp0_b32" => self.state.scc = (s0 & (1u32 << (s1 & 31))) == 0,
             "s_bitcmp1_b32" => self.state.scc = (s0 & (1u32 << (s1 & 31))) != 0,
+            _ => return self.exec_sop_more(name, offset, dst, src, imm, (s0, s0_64), (s1, s1_64)),
+        }
+        Ok(None)
+    }
+
+    /// The SALU opcodes beyond the common ones: bit counts and scans, bit
+    /// fields, 64-bit logic, packing, `s_movrel*`, and the SOPK no-ops.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_sop_more(
+        &mut self,
+        name: &str,
+        offset: usize,
+        dst: Option<Operand>,
+        src: &[Operand],
+        imm: Option<u16>,
+        (s0, s0_64): (u32, u64),
+        (s1, s1_64): (u32, u64),
+    ) -> Result<Option<usize>, InterpError> {
+        let _ = imm;
+        let unsupported = || InterpError::UnsupportedInstruction {
+            offset,
+            mnemonic: name.to_owned(),
+        };
+        // Writes a 32/64-bit result and sets SCC = result != 0.
+        macro_rules! set32 {
+            ($r:expr) => {{
+                let r: u32 = $r;
+                self.write_scalar_dst(dst, r);
+                self.state.scc = r != 0;
+            }};
+        }
+        macro_rules! set64 {
+            ($r:expr) => {{
+                let r: u64 = $r;
+                self.write_scalar_dst_u64(dst, r);
+                self.state.scc = r != 0;
+            }};
+        }
+        let bfe = |x: u64, bits: u32, signed: bool| -> u64 {
+            let (off, width) = (s1 & (bits - 1), (s1 >> 16 & 0x7F).min(bits));
+            if width == 0 {
+                return 0;
+            }
+            let field = x >> off & (u64::MAX >> (64 - width));
+            if signed && field >> (width - 1) & 1 != 0 {
+                field | u64::MAX << width
+            } else {
+                field
+            }
+        };
+        let first = |x: u64, bits: u32| -> u32 {
+            if x == 0 {
+                u32::MAX
+            } else {
+                x.trailing_zeros().min(bits)
+            }
+        };
+        // Leading zeros of a `bits`-wide value; -1 when it is 0.
+        let flbit = |x: u64, bits: u32| -> u32 {
+            if x == 0 {
+                u32::MAX
+            } else {
+                x.leading_zeros() - (64 - bits)
+            }
+        };
+        // Leading bits equal to the sign; -1 when all bits are.
+        let flbit_signed = |x: u64, bits: u32| -> u32 {
+            let sign = x >> (bits - 1) & 1 != 0;
+            let x = if sign {
+                !x & (u64::MAX >> (64 - bits))
+            } else {
+                x
+            };
+            flbit(x, bits)
+        };
+        let wqm = |x: u64| {
+            (0..16).fold(0u64, |a, i| {
+                if x >> (4 * i) & 0xF != 0 {
+                    a | 0xF << (4 * i)
+                } else {
+                    a
+                }
+            })
+        };
+        let quadmask = |x: u64| {
+            (0..16).fold(0u64, |a, i| {
+                if x >> (4 * i) & 0xF != 0 {
+                    a | 1 << i
+                } else {
+                    a
+                }
+            })
+        };
+        let dst_val = |s: &Self| dst.map(|d| s.eval_scalar_operand_u64(&d)).transpose();
+        match name {
+            // SOPK no-ops for this model.
+            "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt"
+            | "s_version" => {}
+            "s_mov_fed_b32" => self.write_scalar_dst(dst, s0),
+            "s_brev_b64" => self.write_scalar_dst_u64(dst, s0_64.reverse_bits()),
+            "s_bcnt0_i32_b32" => set32!(s0.count_zeros()),
+            "s_bcnt0_i32_b64" => set32!(s0_64.count_zeros()),
+            "s_bcnt1_i32_b32" => set32!(s0.count_ones()),
+            "s_bcnt1_i32_b64" => set32!(s0_64.count_ones()),
+            "s_ff0_i32_b32" => self.write_scalar_dst(dst, first(u64::from(!s0), 32)),
+            "s_ff0_i32_b64" => self.write_scalar_dst(dst, first(!s0_64, 64)),
+            "s_ff1_i32_b64" => self.write_scalar_dst(dst, first(s0_64, 64)),
+            "s_flbit_i32_b32" => self.write_scalar_dst(dst, flbit(u64::from(s0), 32)),
+            "s_flbit_i32_b64" => self.write_scalar_dst(dst, flbit(s0_64, 64)),
+            "s_flbit_i32" => self.write_scalar_dst(dst, flbit_signed(u64::from(s0), 32)),
+            "s_flbit_i32_i64" => self.write_scalar_dst(dst, flbit_signed(s0_64, 64)),
+            "s_sext_i32_i8" => self.write_scalar_dst(dst, s0 as i8 as i32 as u32),
+            "s_sext_i32_i16" => self.write_scalar_dst(dst, s0 as i16 as i32 as u32),
+            "s_bitset0_b32" | "s_bitset1_b32" => {
+                let d = dst_val(self)?.unwrap_or(0) as u32;
+                let b = 1u32 << (s0 & 31);
+                self.write_scalar_dst(
+                    dst,
+                    if name == "s_bitset1_b32" {
+                        d | b
+                    } else {
+                        d & !b
+                    },
+                );
+            }
+            "s_bitset0_b64" | "s_bitset1_b64" => {
+                let d = dst_val(self)?.unwrap_or(0);
+                let b = 1u64 << (s0 & 63);
+                self.write_scalar_dst_u64(
+                    dst,
+                    if name == "s_bitset1_b64" {
+                        d | b
+                    } else {
+                        d & !b
+                    },
+                );
+            }
+            "s_wqm_b32" => set32!(wqm(u64::from(s0)) as u32),
+            "s_wqm_b64" => set64!(wqm(s0_64)),
+            "s_quadmask_b32" => set32!(quadmask(u64::from(s0)) as u32),
+            "s_quadmask_b64" => set64!(quadmask(s0_64)),
+            "s_bitreplicate_b64_b32" => self.write_scalar_dst_u64(
+                dst,
+                (0..32).fold(0u64, |a, i| {
+                    if s0 >> i & 1 != 0 {
+                        a | 3 << (2 * i)
+                    } else {
+                        a
+                    }
+                }),
+            ),
+            "s_movrels_b32" | "s_movrels_b64" | "s_movreld_b32" | "s_movreld_b64" => {
+                let wide = name.ends_with("_b64");
+                let moved = |code: u8| -> Result<u8, InterpError> {
+                    let c = u32::from(code) + self.state.m0;
+                    if c + u32::from(wide) > 105 {
+                        return Err(InterpError::RegisterOutOfRange(format!("s{c}")));
+                    }
+                    Ok(c as u8)
+                };
+                let (from, to) = match (src.first(), dst) {
+                    (
+                        Some(Operand::Scalar { code: s, .. }),
+                        Some(Operand::Scalar { code: d, .. }),
+                    ) => (*s, d),
+                    _ if name.starts_with("s_movreld") => {
+                        let Some(Operand::Scalar { code: d, .. }) = dst else {
+                            return Err(unsupported());
+                        };
+                        let to = moved(d)?;
+                        if wide {
+                            self.state.write_sgpr_u64(to, s0_64);
+                        } else {
+                            self.state.write_sgpr(to, s0);
+                        }
+                        return Ok(None);
+                    }
+                    _ => return Err(unsupported()),
+                };
+                let (from, to) = if name.starts_with("s_movrels") {
+                    (moved(from)?, to)
+                } else {
+                    (from, moved(to)?)
+                };
+                if wide {
+                    let x = self.state.read_sgpr_u64(from);
+                    self.state.write_sgpr_u64(to, x);
+                } else {
+                    let x = self.state.read_sgpr(from);
+                    self.state.write_sgpr(to, x);
+                }
+            }
+            // SOP2.
+            "s_orn2_b32" => set32!(s0 | !s1),
+            "s_orn2_b64" => set64!(s0_64 | !s1_64),
+            "s_nand_b32" => set32!(!(s0 & s1)),
+            "s_nand_b64" => set64!(!(s0_64 & s1_64)),
+            "s_nor_b32" => set32!(!(s0 | s1)),
+            "s_nor_b64" => set64!(!(s0_64 | s1_64)),
+            "s_xnor_b32" => set32!(!(s0 ^ s1)),
+            "s_xnor_b64" => set64!(!(s0_64 ^ s1_64)),
+            "s_ashr_i64" => set64!(((s0_64 as i64) >> (s1 & 63)) as u64),
+            "s_bfe_i32" => set32!(bfe(u64::from(s0), 32, true) as u32),
+            "s_bfe_u64" => set64!(bfe(s0_64, 64, false)),
+            "s_bfe_i64" => set64!(bfe(s0_64, 64, true)),
+            "s_bfm_b64" => {
+                let width = s0 & 63;
+                self.write_scalar_dst_u64(dst, ((1u64 << width) - 1) << (s1 & 63));
+            }
+            "s_absdiff_i32" => set32!((s0 as i32).wrapping_sub(s1 as i32).unsigned_abs()),
+            "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+                let n = u32::from(name.as_bytes()[6] - b'0');
+                let r = (u64::from(s0) << n) + u64::from(s1);
+                self.write_scalar_dst(dst, r as u32);
+                self.state.scc = r >> 32 != 0;
+            }
+            "s_mul_hi_u32" => {
+                self.write_scalar_dst(dst, ((u64::from(s0) * u64::from(s1)) >> 32) as u32)
+            }
+            "s_mul_hi_i32" => self.write_scalar_dst(
+                dst,
+                ((i64::from(s0 as i32) * i64::from(s1 as i32)) >> 32) as u32,
+            ),
+            "s_pack_ll_b32_b16" => self.write_scalar_dst(dst, s0 & 0xFFFF | s1 << 16),
+            "s_pack_lh_b32_b16" => self.write_scalar_dst(dst, s0 & 0xFFFF | s1 & 0xFFFF_0000),
+            "s_pack_hh_b32_b16" => self.write_scalar_dst(dst, s0 >> 16 | s1 & 0xFFFF_0000),
+            // SOPC.
+            "s_cmp_eq_u64" => self.state.scc = s0_64 == s1_64,
+            "s_cmp_lg_u64" => self.state.scc = s0_64 != s1_64,
+            "s_bitcmp0_b64" => self.state.scc = s0_64 >> (s1 & 63) & 1 == 0,
+            "s_bitcmp1_b64" => self.state.scc = s0_64 >> (s1 & 63) & 1 != 0,
             _ => {
                 return Err(InterpError::UnsupportedInstruction {
                     offset,
@@ -1007,679 +1341,26 @@ impl Interpreter {
         }
         Ok(None)
     }
+}
 
-    fn exec_valu(&mut self, name: &str, offset: usize, v: &Valu) -> Result<(), InterpError> {
-        let lanes = self.state.wave_width.lane_count();
-
-        if v.sdwa.is_some() || v.dpp.is_some() || v.opsel != 0 || v.opsel_hi != 0 || v.neg_hi != 0 {
-            return Err(InterpError::UnsupportedInstruction {
-                offset,
-                mnemonic: format!("{name} with SDWA, DPP, or packed modifiers"),
-            });
+/// Whether SALU source `i` of `name` is 64 bits wide.
+fn sop_src_is_64(name: &str, i: usize) -> bool {
+    let ty = name.rsplit('_').next().unwrap_or_default();
+    match name {
+        "s_bitset0_b64"
+        | "s_bitset1_b64"
+        | "s_bitreplicate_b64_b32"
+        | "s_bfm_b64"
+        | "s_getpc_b64"
+        | "s_call_b64" => false,
+        _ if i == 0 => ty.ends_with("64"),
+        // Shift amounts, bit-field controls and bit indices are 32 bits.
+        _ => {
+            ty.ends_with("64")
+                && !["s_lshl_", "s_lshr_", "s_ashr_", "s_bfe_", "s_bitcmp"]
+                    .iter()
+                    .any(|p| name.starts_with(p))
         }
-
-        // Cross-lane instructions first
-        match name {
-            "v_readfirstlane_b32" => {
-                let first = (0..lanes).find(|&l| self.state.lane_active(l)).unwrap_or(0);
-                let val = self.eval_operand_lane(&v.src[0], first)?;
-                self.write_scalar_dst(v.dst, val);
-                return Ok(());
-            }
-            "v_readlane_b32" => {
-                let sel = self.eval_scalar_operand_u32(&v.src[1]) & 63;
-                let val = self.eval_operand_lane(&v.src[0], sel)?;
-                self.write_scalar_dst(v.dst, val);
-                return Ok(());
-            }
-            "v_writelane_b32" => {
-                let val = self.eval_scalar_operand_u32(&v.src[0]);
-                let sel = self.eval_scalar_operand_u32(&v.src[1]) & 63;
-                if let Some(Operand::Vector { reg, .. }) = v.dst {
-                    self.state.write_vgpr(reg, sel, val)?;
-                }
-                return Ok(());
-            }
-            "v_permlane16_b32" | "v_permlanex16_b32" => {
-                let xor16 = name.contains('x');
-                let ctrl = (self.eval_scalar_operand_u32(&v.src[1]) as u64)
-                    | (u64::from(self.eval_scalar_operand_u32(&v.src[2])) << 32);
-                let mut orig = vec![0u32; lanes as usize];
-                for l in 0..lanes {
-                    orig[l as usize] = self.eval_operand_lane(&v.src[0], l)?;
-                }
-                for l in 0..lanes {
-                    if !self.state.lane_active(l) {
-                        continue;
-                    }
-                    let row_base = (l & !15) ^ if xor16 { 16 } else { 0 };
-                    let nibble = (ctrl >> ((l & 15) * 4)) & 0xf;
-                    let src_lane = (row_base + nibble as u32).min(lanes - 1);
-                    if let Some(Operand::Vector { reg, .. }) = v.dst {
-                        self.state.write_vgpr(reg, l, orig[src_lane as usize])?;
-                    }
-                }
-                return Ok(());
-            }
-            _ => {}
-        }
-
-        // Vector compare instructions write lane bitmasks into VCC or destination SGPR pair
-        if name.starts_with("v_cmp") {
-            let mut mask = 0u64;
-            for lane in 0..lanes {
-                if !self.state.lane_active(lane) {
-                    continue;
-                }
-                let ok = if name.ends_with("_f32") {
-                    let a = self.eval_valu_src_f32(v, 0, lane)?;
-                    let b = self.eval_valu_src_f32(v, 1, lane)?;
-                    eval_fcmp_op(name, a, b)
-                } else {
-                    let a = self.eval_operand_lane(&v.src[0], lane)?;
-                    let b = self.eval_operand_lane(&v.src[1], lane)?;
-                    eval_cmp_op(name, a, b)
-                };
-                if ok {
-                    mask |= 1u64 << lane;
-                }
-            }
-            match v.dst {
-                Some(Operand::Scalar { code, .. }) => self.state.write_sgpr_u64(code, mask),
-                None => self.state.vcc = mask & self.state.wave_width.full_mask(),
-                _ => {}
-            }
-            return Ok(());
-        }
-
-        let Some(Operand::Vector { reg: dst_reg, .. }) = v.dst else {
-            return Err(InterpError::UnsupportedInstruction {
-                offset,
-                mnemonic: name.to_owned(),
-            });
-        };
-
-        for lane in 0..lanes {
-            if !self.state.lane_active(lane) {
-                continue;
-            }
-            let out_bits: u32 = match name {
-                "v_mov_b32" => {
-                    if (v.abs | v.neg) != 0 {
-                        self.eval_valu_src_f32(v, 0, lane)?.to_bits()
-                    } else {
-                        self.eval_operand_lane(&v.src[0], lane)?
-                    }
-                }
-                "v_add_f32" => apply_fmod(
-                    self.eval_valu_src_f32(v, 0, lane)? + self.eval_valu_src_f32(v, 1, lane)?,
-                    v,
-                ),
-                "v_sub_f32" => apply_fmod(
-                    self.eval_valu_src_f32(v, 0, lane)? - self.eval_valu_src_f32(v, 1, lane)?,
-                    v,
-                ),
-                "v_subrev_f32" => apply_fmod(
-                    self.eval_valu_src_f32(v, 1, lane)? - self.eval_valu_src_f32(v, 0, lane)?,
-                    v,
-                ),
-                "v_mul_f32" | "v_mul_legacy_f32" => apply_fmod(
-                    self.eval_valu_src_f32(v, 0, lane)? * self.eval_valu_src_f32(v, 1, lane)?,
-                    v,
-                ),
-                "v_fma_f32" | "v_mad_f32" | "v_fma_legacy_f32" => apply_fmod(
-                    self.eval_valu_src_f32(v, 0, lane)?.mul_add(
-                        self.eval_valu_src_f32(v, 1, lane)?,
-                        self.eval_valu_src_f32(v, 2, lane)?,
-                    ),
-                    v,
-                ),
-                "v_fmac_f32" | "v_mac_f32" => {
-                    let prev = f32::from_bits(self.state.read_vgpr(dst_reg, lane)?);
-                    apply_fmod(
-                        self.eval_valu_src_f32(v, 0, lane)?
-                            .mul_add(self.eval_valu_src_f32(v, 1, lane)?, prev),
-                        v,
-                    )
-                }
-                "v_min_f32" => {
-                    let a = self.eval_valu_src_f32(v, 0, lane)?;
-                    let b = self.eval_valu_src_f32(v, 1, lane)?;
-                    apply_fmod(
-                        if a.is_nan() {
-                            b
-                        } else if b.is_nan() {
-                            a
-                        } else {
-                            a.min(b)
-                        },
-                        v,
-                    )
-                }
-                "v_max_f32" => {
-                    let a = self.eval_valu_src_f32(v, 0, lane)?;
-                    let b = self.eval_valu_src_f32(v, 1, lane)?;
-                    apply_fmod(
-                        if a.is_nan() {
-                            b
-                        } else if b.is_nan() {
-                            a
-                        } else {
-                            a.max(b)
-                        },
-                        v,
-                    )
-                }
-                "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                    apply_fmod(1.0 / self.eval_valu_src_f32(v, 0, lane)?, v)
-                }
-                "v_rsq_f32" => apply_fmod(1.0 / self.eval_valu_src_f32(v, 0, lane)?.sqrt(), v),
-                "v_sqrt_f32" => apply_fmod(self.eval_valu_src_f32(v, 0, lane)?.sqrt(), v),
-                "v_floor_f32" => apply_fmod(self.eval_valu_src_f32(v, 0, lane)?.floor(), v),
-                "v_ceil_f32" => apply_fmod(self.eval_valu_src_f32(v, 0, lane)?.ceil(), v),
-                "v_trunc_f32" => apply_fmod(self.eval_valu_src_f32(v, 0, lane)?.trunc(), v),
-                "v_fract_f32" => apply_fmod(self.eval_valu_src_f32(v, 0, lane)?.fract(), v),
-                "v_sin_f32" => apply_fmod(
-                    (self.eval_valu_src_f32(v, 0, lane)? * std::f32::consts::TAU).sin(),
-                    v,
-                ),
-                "v_cos_f32" => apply_fmod(
-                    (self.eval_valu_src_f32(v, 0, lane)? * std::f32::consts::TAU).cos(),
-                    v,
-                ),
-                "v_exp_f32" => apply_fmod(self.eval_valu_src_f32(v, 0, lane)?.exp2(), v),
-                "v_log_f32" => apply_fmod(self.eval_valu_src_f32(v, 0, lane)?.log2(), v),
-                "v_cvt_i32_f32" => (self.eval_valu_src_f32(v, 0, lane)? as i32) as u32,
-                "v_cvt_u32_f32" => self.eval_valu_src_f32(v, 0, lane)? as u32,
-                "v_cvt_f32_i32" => {
-                    apply_fmod((self.eval_operand_lane(&v.src[0], lane)? as i32) as f32, v)
-                }
-                "v_cvt_f32_u32" => apply_fmod(self.eval_operand_lane(&v.src[0], lane)? as f32, v),
-                "v_add_nc_u32" | "v_add_u32" => self
-                    .eval_operand_lane(&v.src[0], lane)?
-                    .wrapping_add(self.eval_operand_lane(&v.src[1], lane)?),
-                "v_sub_nc_u32" | "v_sub_u32" => self
-                    .eval_operand_lane(&v.src[0], lane)?
-                    .wrapping_sub(self.eval_operand_lane(&v.src[1], lane)?),
-                "v_subrev_nc_u32" | "v_subrev_u32" => self
-                    .eval_operand_lane(&v.src[1], lane)?
-                    .wrapping_sub(self.eval_operand_lane(&v.src[0], lane)?),
-                "v_mul_lo_u32" | "v_mul_lo_i32" => self
-                    .eval_operand_lane(&v.src[0], lane)?
-                    .wrapping_mul(self.eval_operand_lane(&v.src[1], lane)?),
-                "v_mul_i32_i24" => {
-                    let a = sign_ext_24(self.eval_operand_lane(&v.src[0], lane)?);
-                    let b = sign_ext_24(self.eval_operand_lane(&v.src[1], lane)?);
-                    a.wrapping_mul(b) as u32
-                }
-                "v_mul_u32_u24" => {
-                    let a = self.eval_operand_lane(&v.src[0], lane)? & 0x00FF_FFFF;
-                    let b = self.eval_operand_lane(&v.src[1], lane)? & 0x00FF_FFFF;
-                    a.wrapping_mul(b)
-                }
-                "v_and_b32" => {
-                    self.eval_operand_lane(&v.src[0], lane)?
-                        & self.eval_operand_lane(&v.src[1], lane)?
-                }
-                "v_or_b32" => {
-                    self.eval_operand_lane(&v.src[0], lane)?
-                        | self.eval_operand_lane(&v.src[1], lane)?
-                }
-                "v_xor_b32" => {
-                    self.eval_operand_lane(&v.src[0], lane)?
-                        ^ self.eval_operand_lane(&v.src[1], lane)?
-                }
-                "v_not_b32" => !self.eval_operand_lane(&v.src[0], lane)?,
-                "v_lshlrev_b32" => self
-                    .eval_operand_lane(&v.src[1], lane)?
-                    .wrapping_shl(self.eval_operand_lane(&v.src[0], lane)? & 31),
-                "v_lshrrev_b32" => self
-                    .eval_operand_lane(&v.src[1], lane)?
-                    .wrapping_shr(self.eval_operand_lane(&v.src[0], lane)? & 31),
-                "v_ashrrev_i32" => {
-                    ((self.eval_operand_lane(&v.src[1], lane)? as i32)
-                        .wrapping_shr(self.eval_operand_lane(&v.src[0], lane)? & 31))
-                        as u32
-                }
-                "v_min_u32" => self
-                    .eval_operand_lane(&v.src[0], lane)?
-                    .min(self.eval_operand_lane(&v.src[1], lane)?),
-                "v_max_u32" => self
-                    .eval_operand_lane(&v.src[0], lane)?
-                    .max(self.eval_operand_lane(&v.src[1], lane)?),
-                "v_min_i32" => {
-                    ((self.eval_operand_lane(&v.src[0], lane)? as i32)
-                        .min(self.eval_operand_lane(&v.src[1], lane)? as i32))
-                        as u32
-                }
-                "v_max_i32" => {
-                    ((self.eval_operand_lane(&v.src[0], lane)? as i32)
-                        .max(self.eval_operand_lane(&v.src[1], lane)? as i32))
-                        as u32
-                }
-                "v_bfe_u32" => {
-                    let s0 = self.eval_operand_lane(&v.src[0], lane)?;
-                    let s1 = self.eval_operand_lane(&v.src[1], lane)? & 31;
-                    let w = self.eval_operand_lane(&v.src[2], lane)? & 31;
-                    let mask = if w == 0 { 0 } else { u32::MAX >> (32 - w) };
-                    (s0.wrapping_shr(s1)) & mask
-                }
-                "v_bfi_b32" => {
-                    let s0 = self.eval_operand_lane(&v.src[0], lane)?;
-                    let s1 = self.eval_operand_lane(&v.src[1], lane)?;
-                    let s2 = self.eval_operand_lane(&v.src[2], lane)?;
-                    (s0 & s1) | (!s0 & s2)
-                }
-                "v_cndmask_b32" => {
-                    let cond = if let Some(Operand::Scalar { code, .. }) = v.src.get(2) {
-                        (self.state.read_sgpr_u64(*code) >> lane) & 1 != 0
-                    } else {
-                        ((self.state.vcc >> lane) & 1) != 0
-                    };
-                    if cond {
-                        self.eval_operand_lane(&v.src[1], lane)?
-                    } else {
-                        self.eval_operand_lane(&v.src[0], lane)?
-                    }
-                }
-                _ => {
-                    return Err(InterpError::UnsupportedInstruction {
-                        offset,
-                        mnemonic: name.to_owned(),
-                    });
-                }
-            };
-            self.state.write_vgpr(dst_reg, lane, out_bits)?;
-        }
-        Ok(())
-    }
-
-    fn exec_smem(
-        &mut self,
-        name: &str,
-        offset_pc: usize,
-        data: Option<Operand>,
-        base: Operand,
-        imm_offset: i32,
-        soffset: Operand,
-    ) -> Result<(), InterpError> {
-        let base_addr = self.eval_scalar_operand_u64(&base) & 0x0000_FFFF_FFFF_FFFF;
-        let dyn_off = self.eval_scalar_operand_u32(&soffset) as i32 as i64;
-        let addr = (base_addr as i64 + i64::from(imm_offset) + dyn_off) as u64;
-        let dwords = match name {
-            "s_load_dword" | "s_buffer_load_dword" => 1,
-            "s_load_dwordx2" | "s_buffer_load_dwordx2" => 2,
-            "s_load_dwordx4" | "s_buffer_load_dwordx4" => 4,
-            "s_load_dwordx8" | "s_buffer_load_dwordx8" => 8,
-            _ => {
-                return Err(InterpError::UnsupportedInstruction {
-                    offset: offset_pc,
-                    mnemonic: name.to_owned(),
-                });
-            }
-        };
-        let Some(Operand::Scalar { code, .. }) = data else {
-            return Ok(());
-        };
-        for w in 0..dwords {
-            let val = self.state.vmem.read_u32(
-                MemorySpace::ConstantBuffer,
-                addr.wrapping_add((w as u64) * 4),
-            )?;
-            self.state.write_sgpr(offset_register(code, w as u8)?, val);
-        }
-        self.state.mem_log.push(MemoryAccessEvent {
-            step: self.state.steps,
-            offset: offset_pc,
-            space: MemorySpace::ConstantBuffer,
-            addr,
-            bytes: dwords * 4,
-            is_write: false,
-            active_lanes: self.state.exec,
-        });
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_ds(
-        &mut self,
-        name: &str,
-        offset_pc: usize,
-        dst: Option<Operand>,
-        addr: Option<Operand>,
-        data: &[Operand],
-        offset0: u8,
-        offset1: u8,
-    ) -> Result<(), InterpError> {
-        let lanes = self.state.wave_width.lane_count();
-        if name == "ds_swizzle_b32" || name == "ds_bpermute_b32" {
-            let mut src_vals = vec![0u32; lanes as usize];
-            if let Some(d0) = data.first() {
-                for l in 0..lanes {
-                    src_vals[l as usize] = self.eval_operand_lane(d0, l)?;
-                }
-            }
-            for l in 0..lanes {
-                if !self.state.lane_active(l) {
-                    continue;
-                }
-                let val = if name == "ds_bpermute_b32" {
-                    let idx_bytes = addr
-                        .map(|a| self.eval_operand_lane(&a, l))
-                        .transpose()?
-                        .unwrap_or(0);
-                    let target_lane = ((idx_bytes >> 2) & 63).min(lanes - 1);
-                    src_vals[target_lane as usize]
-                } else {
-                    let xor_mask = u32::from(offset0) & 31;
-                    let target_lane = (l ^ xor_mask).min(lanes - 1);
-                    src_vals[target_lane as usize]
-                };
-                if let Some(Operand::Vector { reg, .. }) = dst {
-                    self.state.write_vgpr(reg, l, val)?;
-                }
-            }
-            return Ok(());
-        }
-
-        let Some(addr_op) = addr else {
-            return Err(InterpError::UnsupportedInstruction {
-                offset: offset_pc,
-                mnemonic: name.to_owned(),
-            });
-        };
-        for l in 0..lanes {
-            if !self.state.lane_active(l) {
-                continue;
-            }
-            let address = self.eval_operand_lane(&addr_op, l)? as usize;
-            let immediate = if name == "ds_read2_b32" {
-                usize::from(offset0) * 4
-            } else {
-                usize::from(u16::from_le_bytes([offset0, offset1]))
-            };
-            let base = address + immediate;
-            match name {
-                "ds_write_b32" => {
-                    let v = self.eval_operand_lane(&data[0], l)?;
-                    lds_write_u32(&mut self.state.lds, base, v)?;
-                }
-                "ds_write_b64" => {
-                    if let Some(Operand::Vector { reg, .. }) = data.first() {
-                        let lo = self.state.read_vgpr(*reg, l)?;
-                        let hi = self.state.read_vgpr(offset_register(*reg, 1)?, l)?;
-                        lds_write_u32(&mut self.state.lds, base, lo)?;
-                        lds_write_u32(&mut self.state.lds, base + 4, hi)?;
-                    }
-                }
-                "ds_read_b32" | "ds_read2_b32" => {
-                    let lo = lds_read_u32(&self.state.lds, base)?;
-                    if let Some(Operand::Vector { reg, .. }) = dst {
-                        self.state.write_vgpr(reg, l, lo)?;
-                        if name == "ds_read2_b32" {
-                            let hi =
-                                lds_read_u32(&self.state.lds, address + usize::from(offset1) * 4)?;
-                            self.state.write_vgpr(offset_register(reg, 1)?, l, hi)?;
-                        }
-                    }
-                }
-                "ds_read_b64" => {
-                    let lo = lds_read_u32(&self.state.lds, base)?;
-                    let hi = lds_read_u32(&self.state.lds, base + 4)?;
-                    if let Some(Operand::Vector { reg, .. }) = dst {
-                        self.state.write_vgpr(reg, l, lo)?;
-                        self.state.write_vgpr(offset_register(reg, 1)?, l, hi)?;
-                    }
-                }
-                "ds_add_u32" | "ds_add_rtn_u32" => {
-                    let inc = self.eval_operand_lane(&data[0], l)?;
-                    let old = lds_read_u32(&self.state.lds, base)?;
-                    lds_write_u32(&mut self.state.lds, base, old.wrapping_add(inc))?;
-                    if let Some(Operand::Vector { reg, .. }) = dst {
-                        self.state.write_vgpr(reg, l, old)?;
-                    }
-                }
-                _ => {
-                    return Err(InterpError::UnsupportedInstruction {
-                        offset: offset_pc,
-                        mnemonic: name.to_owned(),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_flat(
-        &mut self,
-        name: &str,
-        offset_pc: usize,
-        dst: Option<Operand>,
-        addr: Option<Operand>,
-        data: Option<Operand>,
-        saddr: Option<Operand>,
-        offset: i16,
-    ) -> Result<(), InterpError> {
-        let Some(addr_op) = addr else {
-            return Err(InterpError::UnsupportedInstruction {
-                offset: offset_pc,
-                mnemonic: name.to_owned(),
-            });
-        };
-        let lanes = self.state.wave_width.lane_count();
-        for l in 0..lanes {
-            if !self.state.lane_active(l) {
-                continue;
-            }
-            let va_base = if let Some(Operand::Scalar { code, .. }) = saddr {
-                let sbase = self.state.read_sgpr_u64(code);
-                let voff = self.eval_operand_lane(&addr_op, l)? as u64;
-                sbase
-                    .wrapping_add(voff)
-                    .wrapping_add_signed(i64::from(offset))
-            } else if let Operand::Vector { reg, .. } = addr_op {
-                let lo = u64::from(self.state.read_vgpr(reg, l)?);
-                let hi = u64::from(self.state.read_vgpr(offset_register(reg, 1)?, l)?);
-                (lo | (hi << 32)).wrapping_add_signed(i64::from(offset))
-            } else {
-                0
-            };
-
-            match name {
-                "global_load_dword" | "flat_load_dword" => {
-                    let val = self
-                        .state
-                        .vmem
-                        .read_u32(MemorySpace::GlobalVirtualAddress, va_base)?;
-                    if let Some(Operand::Vector { reg, .. }) = dst {
-                        self.state.write_vgpr(reg, l, val)?;
-                    }
-                }
-                "global_load_dwordx2" | "flat_load_dwordx2" => {
-                    let lo = self
-                        .state
-                        .vmem
-                        .read_u32(MemorySpace::GlobalVirtualAddress, va_base)?;
-                    let hi = self
-                        .state
-                        .vmem
-                        .read_u32(MemorySpace::GlobalVirtualAddress, va_base.wrapping_add(4))?;
-                    if let Some(Operand::Vector { reg, .. }) = dst {
-                        self.state.write_vgpr(reg, l, lo)?;
-                        self.state.write_vgpr(offset_register(reg, 1)?, l, hi)?;
-                    }
-                }
-                "global_load_dwordx4" | "flat_load_dwordx4" => {
-                    if let Some(Operand::Vector { reg, .. }) = dst {
-                        for w in 0..4u8 {
-                            let val = self.state.vmem.read_u32(
-                                MemorySpace::GlobalVirtualAddress,
-                                va_base.wrapping_add(u64::from(w) * 4),
-                            )?;
-                            self.state.write_vgpr(offset_register(reg, w)?, l, val)?;
-                        }
-                    }
-                }
-                "global_store_dword" | "flat_store_dword" => {
-                    let val = data
-                        .map(|d| self.eval_operand_lane(&d, l))
-                        .transpose()?
-                        .unwrap_or(0);
-                    self.state
-                        .vmem
-                        .write_u32(MemorySpace::GlobalVirtualAddress, va_base, val)?;
-                }
-                "global_atomic_add" | "global_atomic_sub" | "global_atomic_umin"
-                | "global_atomic_umax" | "global_atomic_fmin" | "global_atomic_fmax"
-                | "global_atomic_and" | "global_atomic_or" | "global_atomic_xor" => {
-                    let rhs = data
-                        .map(|d| self.eval_operand_lane(&d, l))
-                        .transpose()?
-                        .unwrap_or(0);
-                    let old = self
-                        .state
-                        .vmem
-                        .read_u32(MemorySpace::GlobalVirtualAddress, va_base)?;
-                    let new = exec_atomic_u32(name, old, rhs);
-                    self.state
-                        .vmem
-                        .write_u32(MemorySpace::GlobalVirtualAddress, va_base, new)?;
-                    if let Some(Operand::Vector { reg, .. }) = dst {
-                        self.state.write_vgpr(reg, l, old)?;
-                    }
-                }
-                _ => {
-                    return Err(InterpError::UnsupportedInstruction {
-                        offset: offset_pc,
-                        mnemonic: name.to_owned(),
-                    });
-                }
-            }
-            self.state.mem_log.push(MemoryAccessEvent {
-                step: self.state.steps,
-                offset: offset_pc,
-                space: MemorySpace::GlobalVirtualAddress,
-                addr: va_base,
-                bytes: 4,
-                is_write: name.contains("store") || name.contains("atomic"),
-                active_lanes: self.state.exec,
-            });
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exec_buffer(
-        &mut self,
-        name: &str,
-        offset_pc: usize,
-        data: Option<Operand>,
-        addr: Operand,
-        rsrc: Operand,
-        soffset: Operand,
-        imm_offset: u16,
-        offen: bool,
-        return_atomic_value: bool,
-    ) -> Result<(), InterpError> {
-        let base_va = if let Operand::Scalar { code, .. } = rsrc {
-            let w0 = u64::from(self.state.read_sgpr(code));
-            let w1 = u64::from(self.state.read_sgpr(offset_register(code, 1)?) & 0xFFFF);
-            w0 | (w1 << 32)
-        } else {
-            return Err(InterpError::UnsupportedInstruction {
-                offset: offset_pc,
-                mnemonic: name.to_owned(),
-            });
-        };
-        let s_off = u64::from(self.eval_scalar_operand_u32(&soffset));
-        let lanes = self.state.wave_width.lane_count();
-        for l in 0..lanes {
-            if !self.state.lane_active(l) {
-                continue;
-            }
-            let v_off = if offen {
-                u64::from(self.eval_operand_lane(&addr, l)?)
-            } else {
-                0
-            };
-            let full_va = base_va + s_off + v_off + u64::from(imm_offset);
-            match name {
-                "buffer_load_dword" => {
-                    let val = self
-                        .state
-                        .vmem
-                        .read_u32(MemorySpace::BufferSrvUav, full_va)?;
-                    if let Some(Operand::Vector { reg, .. }) = data {
-                        self.state.write_vgpr(reg, l, val)?;
-                    }
-                }
-                "buffer_load_dwordx4" => {
-                    if let Some(Operand::Vector { reg, .. }) = data {
-                        for w in 0..4u8 {
-                            let val = self
-                                .state
-                                .vmem
-                                .read_u32(MemorySpace::BufferSrvUav, full_va + u64::from(w) * 4)?;
-                            self.state.write_vgpr(offset_register(reg, w)?, l, val)?;
-                        }
-                    }
-                }
-                "buffer_store_dword" => {
-                    if let Some(Operand::Vector { reg, .. }) = data {
-                        let val = self.state.read_vgpr(reg, l)?;
-                        self.state
-                            .vmem
-                            .write_u32(MemorySpace::BufferSrvUav, full_va, val)?;
-                    }
-                }
-                "buffer_store_dwordx2" | "buffer_store_dwordx4" => {
-                    let words = if name.ends_with("x2") { 2u8 } else { 4u8 };
-                    if let Some(Operand::Vector { reg, .. }) = data {
-                        for w in 0..words {
-                            let val = self.state.read_vgpr(offset_register(reg, w)?, l)?;
-                            self.state.vmem.write_u32(
-                                MemorySpace::BufferSrvUav,
-                                full_va + u64::from(w) * 4,
-                                val,
-                            )?;
-                        }
-                    }
-                }
-                "buffer_atomic_add" | "buffer_atomic_or" | "buffer_atomic_and" => {
-                    if let Some(Operand::Vector { reg, .. }) = data {
-                        let rhs = self.state.read_vgpr(reg, l)?;
-                        let old = self
-                            .state
-                            .vmem
-                            .read_u32(MemorySpace::BufferSrvUav, full_va)?;
-                        let new = exec_atomic_u32(name, old, rhs);
-                        self.state
-                            .vmem
-                            .write_u32(MemorySpace::BufferSrvUav, full_va, new)?;
-                        if return_atomic_value {
-                            self.state.write_vgpr(reg, l, old)?;
-                        }
-                    }
-                }
-                _ => {
-                    return Err(InterpError::UnsupportedInstruction {
-                        offset: offset_pc,
-                        mnemonic: name.to_owned(),
-                    });
-                }
-            }
-            self.state.mem_log.push(MemoryAccessEvent {
-                step: self.state.steps,
-                offset: offset_pc,
-                space: MemorySpace::BufferSrvUav,
-                addr: full_va,
-                bytes: 4,
-                is_write: name.contains("store") || name.contains("atomic"),
-                active_lanes: self.state.exec,
-            });
-        }
-        Ok(())
     }
 }
 
@@ -1689,8 +1370,8 @@ fn disp_target(offset: usize, words_len: usize, imm: u16) -> usize {
     (base + disp).max(0) as usize
 }
 
-fn inline_const_u32(c: u8, scc: bool, vcc: u64, exec: u64) -> u32 {
-    match c {
+fn inline_const_u32(c: u8, scc: bool, vcc: u64, exec: u64) -> Option<u32> {
+    Some(match c {
         128..=192 => u32::from(c - 128),
         193..=208 => (-(i32::from(c - 192))) as u32,
         240 => 0.5f32.to_bits(),
@@ -1705,30 +1386,8 @@ fn inline_const_u32(c: u8, scc: bool, vcc: u64, exec: u64) -> u32 {
         251 => u32::from(vcc == 0),
         252 => u32::from(exec == 0),
         253 => u32::from(scc),
-        _ => 0,
-    }
-}
-
-fn apply_fmod(mut f: f32, v: &Valu) -> u32 {
-    match v.omod {
-        1 => f *= 2.0,
-        2 => f *= 4.0,
-        3 => f *= 0.5,
-        _ => {}
-    }
-    if v.clamp {
-        f = if f.is_nan() { 0.0 } else { f.clamp(0.0, 1.0) };
-    }
-    f.to_bits()
-}
-
-fn sign_ext_24(v: u32) -> i32 {
-    let x = v & 0x00FF_FFFF;
-    if (x & 0x0080_0000) != 0 {
-        (x | 0xFF00_0000) as i32
-    } else {
-        x as i32
-    }
+        _ => return None,
+    })
 }
 
 fn eval_cmp_op(name: &str, a: u32, b: u32) -> bool {
@@ -1763,78 +1422,5 @@ fn eval_cmp_op(name: &str, a: u32, b: u32) -> bool {
         }
     } else {
         false
-    }
-}
-
-fn eval_fcmp_op(name: &str, a: f32, b: f32) -> bool {
-    if name.contains("_eq_") {
-        a == b
-    } else if name.contains("_neq_") || name.contains("_lg_") {
-        a != b
-    } else if name.contains("_gt_") {
-        a > b
-    } else if name.contains("_ge_") {
-        a >= b
-    } else if name.contains("_lt_") {
-        a < b
-    } else if name.contains("_le_") {
-        a <= b
-    } else if name.contains("_o_") {
-        !a.is_nan() && !b.is_nan()
-    } else if name.contains("_u_") {
-        a.is_nan() || b.is_nan()
-    } else {
-        false
-    }
-}
-
-fn lds_read_u32(lds: &[u8], addr: usize) -> Result<u32, InterpError> {
-    if addr + 4 > lds.len() {
-        return Err(InterpError::InvalidMemoryAccess {
-            space: MemorySpace::GroupSharedLds,
-            op: "read".into(),
-            addr: addr as u64,
-            bytes: 4,
-            reason: format!("LDS read out of bounds (size={})", lds.len()),
-        });
-    }
-    Ok(u32::from_le_bytes(lds[addr..addr + 4].try_into().unwrap()))
-}
-
-fn lds_write_u32(lds: &mut [u8], addr: usize, val: u32) -> Result<(), InterpError> {
-    if addr + 4 > lds.len() {
-        return Err(InterpError::InvalidMemoryAccess {
-            space: MemorySpace::GroupSharedLds,
-            op: "write".into(),
-            addr: addr as u64,
-            bytes: 4,
-            reason: format!("LDS write out of bounds (size={})", lds.len()),
-        });
-    }
-    lds[addr..addr + 4].copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn exec_atomic_u32(name: &str, old: u32, rhs: u32) -> u32 {
-    if name.ends_with("_add") {
-        old.wrapping_add(rhs)
-    } else if name.ends_with("_sub") {
-        old.wrapping_sub(rhs)
-    } else if name.ends_with("_umin") {
-        old.min(rhs)
-    } else if name.ends_with("_umax") {
-        old.max(rhs)
-    } else if name.ends_with("_fmin") {
-        f32::from_bits(old).min(f32::from_bits(rhs)).to_bits()
-    } else if name.ends_with("_fmax") {
-        f32::from_bits(old).max(f32::from_bits(rhs)).to_bits()
-    } else if name.ends_with("_and") {
-        old & rhs
-    } else if name.ends_with("_or") {
-        old | rhs
-    } else if name.ends_with("_xor") {
-        old ^ rhs
-    } else {
-        old
     }
 }

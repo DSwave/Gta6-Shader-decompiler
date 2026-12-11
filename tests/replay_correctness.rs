@@ -207,13 +207,14 @@ fn unsupported_variants_do_not_report_success() {
     assert_eq!(report.status, ReplayStatus::Unsupported);
     assert!(report.unsupported_error.unwrap().contains("GDS addressing"));
 
-    // RDNA2 DPP/SDWA instructions must not fall through to ordinary VALU semantics.
+    // A DPP control GFX10 does not have (0x130, wave_shl on GFX9) must not fall
+    // through to ordinary VALU semantics.
     code.clear();
-    raw(&mut code, &[0x7e02_02f9, 0x0005_0602, 0xbf81_0000]);
+    raw(&mut code, &[0x7e02_02fa, 0xff01_3002, 0xbf81_0000]);
     let report =
         replay_capture_with_options(&decode(&code).unwrap(), &capture, &ReplayOptions::default());
     assert_eq!(report.status, ReplayStatus::Unsupported);
-    assert!(report.unsupported_error.unwrap().contains("SDWA"));
+    assert!(report.unsupported_error.unwrap().contains("DPP control"));
 }
 
 #[test]

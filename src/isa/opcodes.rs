@@ -239,7 +239,7 @@ pub(crate) const SOPP: &[(u16, &str)] = &[
     (0x028, "s_ttracedata_imm"),
 ];
 
-pub(super) const SMEM: &[(u16, &str)] = &[
+pub(crate) const SMEM: &[(u16, &str)] = &[
     (0x000, "s_load_dword"),
     (0x001, "s_load_dwordx2"),
     (0x002, "s_load_dwordx4"),
@@ -778,7 +778,7 @@ pub(crate) const VOP3: &[(u16, &str)] = &[
     (0x37f, "v_add_nc_i32"),
 ];
 
-pub(super) const VOP3P: &[(u16, &str)] = &[
+pub(crate) const VOP3P: &[(u16, &str)] = &[
     (0x000, "v_pk_mad_i16"),
     (0x001, "v_pk_mul_lo_u16"),
     (0x002, "v_pk_add_i16"),
@@ -809,13 +809,13 @@ pub(super) const VOP3P: &[(u16, &str)] = &[
     (0x022, "v_fma_mixhi_f16"),
 ];
 
-pub(super) const VINTRP: &[(u16, &str)] = &[
+pub(crate) const VINTRP: &[(u16, &str)] = &[
     (0x000, "v_interp_p1_f32"),
     (0x001, "v_interp_p2_f32"),
     (0x002, "v_interp_mov_f32"),
 ];
 
-pub(super) const DS: &[(u16, &str)] = &[
+pub(crate) const DS: &[(u16, &str)] = &[
     (0x000, "ds_add_u32"),
     (0x001, "ds_sub_u32"),
     (0x002, "ds_rsub_u32"),
@@ -972,7 +972,7 @@ pub(super) const DS: &[(u16, &str)] = &[
     (0x0ff, "ds_read_b128"),
 ];
 
-pub(super) const MUBUF: &[(u16, &str)] = &[
+pub(crate) const MUBUF: &[(u16, &str)] = &[
     (0x000, "buffer_load_format_x"),
     (0x001, "buffer_load_format_xy"),
     (0x002, "buffer_load_format_xyz"),
@@ -1050,7 +1050,7 @@ pub(super) const MUBUF: &[(u16, &str)] = &[
     (0x087, "buffer_store_format_d16_xyzw"),
 ];
 
-pub(super) const MTBUF: &[(u16, &str)] = &[
+pub(crate) const MTBUF: &[(u16, &str)] = &[
     (0x000, "tbuffer_load_format_x"),
     (0x001, "tbuffer_load_format_xy"),
     (0x002, "tbuffer_load_format_xyz"),
@@ -1069,7 +1069,7 @@ pub(super) const MTBUF: &[(u16, &str)] = &[
     (0x00f, "tbuffer_store_format_d16_xyzw"),
 ];
 
-pub(super) const MIMG: &[(u16, &str)] = &[
+pub(crate) const MIMG: &[(u16, &str)] = &[
     (0x000, "image_load"),
     (0x001, "image_load_mip"),
     (0x002, "image_load_pck"),
@@ -1180,7 +1180,7 @@ pub(super) const MIMG: &[(u16, &str)] = &[
     (0x0eb, "image_sample_c_cd_cl_g16"),
 ];
 
-pub(super) const FLAT: &[(u16, &str)] = &[
+pub(crate) const FLAT: &[(u16, &str)] = &[
     (0x008, "flat_load_ubyte"),
     (0x009, "flat_load_sbyte"),
     (0x00a, "flat_load_ushort"),
@@ -1237,7 +1237,7 @@ pub(super) const FLAT: &[(u16, &str)] = &[
     (0x060, "flat_atomic_fmax_x2"),
 ];
 
-pub(super) const GLOBAL: &[(u16, &str)] = &[
+pub(crate) const GLOBAL: &[(u16, &str)] = &[
     (0x008, "global_load_ubyte"),
     (0x009, "global_load_sbyte"),
     (0x00a, "global_load_ushort"),
@@ -1297,7 +1297,7 @@ pub(super) const GLOBAL: &[(u16, &str)] = &[
     (0x060, "global_atomic_fmax_x2"),
 ];
 
-pub(super) const SCRATCH: &[(u16, &str)] = &[
+pub(crate) const SCRATCH: &[(u16, &str)] = &[
     (0x008, "scratch_load_ubyte"),
     (0x009, "scratch_load_sbyte"),
     (0x00a, "scratch_load_ushort"),
