@@ -69,6 +69,9 @@ pub struct Instruction {
     /// The translator asks about every instruction eight times; the table is
     /// a binary search.
     name: Option<&'static str>,
+    /// The GPU generation it was decoded for; a few fields differ between them
+    /// (`s_waitcnt_depctr` has `hold_cnt` from GFX10.3 on).
+    target: GfxTarget,
 }
 
 impl Instruction {
@@ -80,12 +83,18 @@ impl Instruction {
             opcode,
             words,
             name: name(encoding, opcode),
+            target: GfxTarget::default(),
         }
     }
 
     /// AMD's name for the opcode, if it is in our table.
     pub fn name(&self) -> Option<&'static str> {
         self.name
+    }
+
+    /// The GPU generation the instruction was decoded for.
+    pub fn target(&self) -> GfxTarget {
+        self.target
     }
 }
 
@@ -365,6 +374,7 @@ fn instruction(code: &[u8], offset: usize, target: GfxTarget) -> Result<Instruct
             (GfxTarget::Gfx103x, Some("v_mad_legacy_f32")) => Some("v_fma_legacy_f32"),
             (_, name) => name,
         },
+        target,
     })
 }
 

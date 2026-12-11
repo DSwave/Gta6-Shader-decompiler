@@ -9,9 +9,11 @@ fn compare_llvm_gfx10_opcode_and_width() {
     let mut problems = BTreeMap::<(String, String), usize>::new();
     let gfx101x = [
         "ds",
+        "exp",
         "flat",
         "mimg",
         "mtbuf",
+        "mubuf",
         "smem",
         "sop1",
         "sop2",
@@ -19,22 +21,34 @@ fn compare_llvm_gfx10_opcode_and_width() {
         "sopk",
         "sopp",
         "vop1",
+        "vop1_dpp16",
+        "vop1_dpp8",
+        "vop1_sdwa",
         "vop2",
+        "vop2_dpp16",
         "vop2_dpp8",
         "vop2_sdwa",
         "vop3",
+        "vop3c",
+        "vop3p_literalv216",
         "vopc",
+        "vopc_sdwa",
     ]
     .into_iter()
     .map(|name| (format!("gfx10_{name}.txt"), GfxTarget::Gfx101x));
     for (name, target) in gfx101x.chain([("gfx1030_new.txt".into(), GfxTarget::Gfx103x)]) {
         let contents = fs::read_to_string(path.join(&name))
             .unwrap_or_else(|error| panic!("LLVM fixture {name}: {error}"));
-        for line in contents
-            .lines()
-            .filter(|line| line.starts_with("# GFX10: "))
-        {
-            let Some((asm, encoding)) = line[9..].split_once("; encoding: [") else {
+        for line in contents.lines().filter(|line| {
+            ["# GFX10: ", "# W32: ", "# W64: "]
+                .iter()
+                .any(|p| line.starts_with(p))
+        }) {
+            let Some((asm, encoding)) = line
+                .split_once(": ")
+                .map_or("", |(_, r)| r)
+                .split_once("; encoding: [")
+            else {
                 continue;
             };
             let Some(first) = asm.split_whitespace().next() else {

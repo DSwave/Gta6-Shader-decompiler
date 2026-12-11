@@ -39,6 +39,8 @@ pub enum Operand {
 
 /// Operand code of `null` (no register; reads as 0).
 pub const NULL: u8 = 125;
+/// SCRATCH SADDR code for "no SGPR and no VGPR" (exec_hi's code); decoded as [`NULL`].
+const SCRATCH_OFF: u8 = 127;
 const VCC: u8 = 106;
 const EXEC: u8 = 126;
 
@@ -313,16 +315,22 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair || name.contains("cmpst") || name.contains("mskor") {
+                } else if pair
+                    || name.contains("cmpst")
+                    || name.contains("mskor")
+                    || name.starts_with("ds_wrap")
+                {
                     2
                 } else {
                     1
                 };
+                // GWS operations carry their one data VGPR in the ADDR field.
+                let data_base = if name.starts_with("ds_gws") { 0 } else { 8 };
                 Fields::Ds {
                     dst: returns.then(|| vector(w1 >> 24, ty * (1 + u8::from(pair)))),
                     addr: (!no_addr).then(|| vector(w1 & 0xFF, 1)),
                     data: (0..data)
-                        .map(|i| vector(w1 >> (8 + 8 * i) & 0xFF, ty))
+                        .map(|i| vector(w1 >> (data_base + 8 * i) & 0xFF, ty))
                         .collect(),
                     offset0: w0 as u8,
                     offset1: (w0 >> 8) as u8,
@@ -396,15 +404,26 @@ impl Instruction {
                 }
             }
             Encoding::Flat | Encoding::Global | Encoding::Scratch => {
-                let saddr = (w1 >> 16 & 0x7F) as u8;
+                let mut saddr = (w1 >> 16 & 0x7F) as u8;
                 let glc = bit(w0, 16);
+                let lds = bit(w0, 13);
                 let n = data_dwords(name);
                 let (load, atomic) = (name.contains("_load_"), name.contains("_atomic_"));
+                // `*_addtid` addresses by lane ID: there is no VGPR address.
+                let addtid = name.contains("_addtid");
                 let addr = match self.encoding {
                     Encoding::Flat => Some(vector(w1 & 0xFF, 2)),
+                    _ if addtid => None,
                     Encoding::Global => Some(vector(w1 & 0xFF, 1 + u8::from(saddr == NULL))),
-                    // With an SGPR base, scratch takes no VGPR.
-                    _ => (saddr == NULL).then(|| vector(w1 & 0xFF, 1)),
+                    // Scratch: SADDR null takes the VGPR offset; 0x7F (exec_hi)
+                    // is neither, only the instruction offset; otherwise the SGPR.
+                    _ => {
+                        let vgpr = saddr == NULL;
+                        if saddr == SCRATCH_OFF {
+                            saddr = NULL;
+                        }
+                        vgpr.then(|| vector(w1 & 0xFF, 1))
+                    }
                 };
                 let ret = if atomic && name.contains("cmpswap") {
                     n / 2
@@ -412,7 +431,8 @@ impl Instruction {
                     n
                 };
                 Fields::Flat {
-                    dst: (load || atomic && glc).then(|| vector(w1 >> 24, ret)),
+                    // An LDS load returns its data to LDS, not to VGPRs.
+                    dst: (load && !lds || atomic && glc).then(|| vector(w1 >> 24, ret)),
                     addr,
                     data: (!load).then(|| vector(w1 >> 8 & 0xFF, n)),
                     saddr: (self.encoding != Encoding::Flat)
@@ -423,7 +443,7 @@ impl Instruction {
                         Encoding::Flat => (w0 & 0x7FF) as i16,
                         _ => ((w0 << 4) as i16) >> 4,
                     },
-                    lds: bit(w0, 13),
+                    lds,
                     cache: cache(glc, bit(w0, 17), bit(w0, 12)),
                 }
             }
@@ -788,7 +808,8 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip; with `a16` the coordinates and LOD/clamp/mip
+/// are packed in pairs.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -825,7 +846,9 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    let grads_per_direction = if a16 || name.ends_with("_g16") {
+    // A16 packs the coordinates and LOD/clamp only. Derivatives are 16-bit
+    // only in the `_g16` opcodes (as LLVM's disassembler sizes them).
+    let grads_per_direction = if name.ends_with("_g16") {
         derivs.div_ceil(2)
     } else {
         derivs

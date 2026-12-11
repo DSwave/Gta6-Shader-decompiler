@@ -3,7 +3,7 @@
 use std::fmt::{self, Display, Write};
 
 use super::fields::{Cache, Dpp, Fields, NULL, Operand, Valu};
-use super::{Encoding, Instruction};
+use super::{Encoding, GfxTarget, Instruction};
 
 impl Instruction {
     /// The instruction in SP3 syntax, e.g. `v_add_f32 v1, 0.5, v8`.
@@ -102,9 +102,9 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
         Fields::Sop { dst, src, imm } => {
             let regs = join(dst.iter().chain(src).map(|o| o.to_string()));
             out = match (name, imm) {
-                ("s_getreg_b32", Some(imm)) => format!("{regs}, {}", hwreg(*imm)),
+                ("s_getreg_b32", Some(imm)) => format!("{regs}, {}", hwreg(*imm, inst.target())),
                 ("s_setreg_b32" | "s_setreg_imm32_b32", Some(imm)) => {
-                    format!("{}, {regs}", hwreg(*imm))
+                    format!("{}, {regs}", hwreg(*imm, inst.target()))
                 }
                 ("s_call_b64" | "s_subvector_loop_begin" | "s_subvector_loop_end", Some(imm)) => {
                     format!("{regs}, {}", label(inst, *imm))
@@ -116,17 +116,21 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
         }
         Fields::Sopp { imm } => {
             out = match name {
-                "s_endpgm"
-                | "s_barrier"
+                "s_barrier"
                 | "s_code_end"
                 | "s_endpgm_saved"
                 | "s_endpgm_ordered_ps_done"
                 | "s_wakeup"
                 | "s_icache_inv"
-                | "s_ttracedata" => String::new(),
+                | "s_ttracedata"
+                | "s_wait_idle" => String::new(),
+                // The immediate is unused but printed when set.
+                "s_endpgm" if *imm == 0 => String::new(),
+                "s_endpgm" => imm.to_string(),
                 "s_branch" => label(inst, *imm),
                 n if n.starts_with("s_cbranch_") => label(inst, *imm),
                 "s_waitcnt" => waitcnt(*imm),
+                "s_waitcnt_depctr" => depctr(*imm, inst.target()),
                 "s_sendmsg" | "s_sendmsghalt" => sendmsg(*imm),
                 _ => format!("0x{imm:04x}"),
             };
@@ -138,6 +142,14 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
             soffset,
             cache,
         } => {
+            let off = match (soffset, offset) {
+                // SOFFSET null: the immediate offset alone, zero included.
+                (Operand::Scalar { code: NULL, .. }, _) => {
+                    format!("0x{:06x}", offset & 0x1F_FFFF)
+                }
+                (_, 0) => soffset.to_string(),
+                _ => format!("{soffset} offset:0x{:06x}", offset & 0x1F_FFFF),
+            };
             if let Some(data) = data {
                 let data = match (name, data) {
                     ("s_atc_probe" | "s_atc_probe_buffer", Operand::Literal(imm)) => {
@@ -145,19 +157,14 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
                     }
                     _ => data.to_string(),
                 };
-                let off = match (soffset, offset) {
-                    (Operand::Scalar { code: NULL, .. }, 0) => soffset.to_string(),
-                    (Operand::Scalar { code: NULL, .. }, _) => {
-                        format!("0x{:06x}", offset & 0x1F_FFFF)
-                    }
-                    (_, 0) => soffset.to_string(),
-                    _ => format!("{soffset} offset:0x{:06x}", offset & 0x1F_FFFF),
-                };
                 out = match name {
                     // The data is a counter or the wave ID; these have no address.
                     "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => data.to_string(),
                     _ => format!("{data}, {base}, {off}"),
                 };
+            } else if name.starts_with("s_dcache_discard") {
+                // An address but no data.
+                out = format!("{base}, {off}");
             }
             flags(&mut out, cache, false);
         }
@@ -180,6 +187,7 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
             gds,
         } => {
             out = join(dst.iter().chain(addr).chain(data).map(|o| o.to_string()));
+            let offset = u16::from(*offset1) << 8 | u16::from(*offset0);
             if super::fields::ds_pair(name) {
                 if *offset0 != 0 {
                     let _ = write!(out, " offset0:{offset0}");
@@ -187,11 +195,10 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
                 if *offset1 != 0 {
                     let _ = write!(out, " offset1:{offset1}");
                 }
-            } else {
-                let offset = u16::from(*offset1) << 8 | u16::from(*offset0);
-                if offset != 0 {
-                    let _ = write!(out, " offset:{offset}");
-                }
+            } else if name == "ds_swizzle_b32" && offset != 0 {
+                let _ = write!(out, " offset:{}", swizzle(offset));
+            } else if offset != 0 {
+                let _ = write!(out, " offset:{offset}");
             }
             if *gds {
                 out.push_str(" gds");
@@ -211,12 +218,22 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
             cache,
         } => {
             if let Some(data) = data {
+                // Without offen or idxen the address VGPR is not read.
+                let addr = if *offen || *idxen {
+                    addr.to_string()
+                } else {
+                    "off".to_string()
+                };
                 // An LDS load returns its data to LDS, so vdata is unused.
                 out = if *lds && name.contains("_load_") {
                     format!("{addr}, {rsrc}, {soffset}")
                 } else {
                     format!("{data}, {addr}, {rsrc}, {soffset}")
                 };
+                // Format 1 (BUF_FMT_8_UNORM) is the default and not written.
+                if let Some(format) = format.filter(|f| *f != 1) {
+                    let _ = write!(out, " format:{}", buffer_format(format));
+                }
                 if *idxen {
                     out.push_str(" idxen");
                 }
@@ -225,9 +242,6 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
                 }
                 if *offset != 0 {
                     let _ = write!(out, " offset:{offset}");
-                }
-                if let Some(format) = format {
-                    let _ = write!(out, " format:[{}]", buffer_format(*format));
                 }
             }
             flags(&mut out, cache, false);
@@ -260,7 +274,7 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
                     many.iter()
                         .map(|o| o.to_string())
                         .collect::<Vec<_>>()
-                        .join(",")
+                        .join(", ")
                 ),
             };
             out = join(
@@ -268,28 +282,37 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
                     .into_iter()
                     .chain(sampler.map(|s| s.to_string())),
             );
-            if *dmask != 1 {
-                let _ = write!(out, " dmask:0x{dmask:x}");
-            }
-            let dims = [
-                "1D",
-                "2D",
-                "3D",
-                "CUBE",
-                "1D_ARRAY",
-                "2D_ARRAY",
-                "2D_MSAA",
-                "2D_MSAA_ARRAY",
-            ];
-            let _ = write!(out, " dim:SQ_RSRC_IMG_{}", dims[usize::from(*dim & 7)]);
-            for (on, text) in [(*r128, "r128"), (*unorm, "unorm")] {
-                if on {
-                    out.push(' ');
-                    out.push_str(text);
+            // The BVH opcodes take fixed dmask/dim/unorm/r128 values: not
+            // written, as in LLVM.
+            let bvh = name.starts_with("image_bvh");
+            if !bvh {
+                if *dmask != 1 {
+                    let _ = write!(out, " dmask:0x{dmask:x}");
+                }
+                let dims = [
+                    "1D",
+                    "2D",
+                    "3D",
+                    "CUBE",
+                    "1D_ARRAY",
+                    "2D_ARRAY",
+                    "2D_MSAA",
+                    "2D_MSAA_ARRAY",
+                ];
+                let _ = write!(out, " dim:SQ_RSRC_IMG_{}", dims[usize::from(*dim & 7)]);
+                if *unorm {
+                    out.push_str(" unorm");
                 }
             }
             flags(&mut out, cache, true);
-            for (on, text) in [(*a16, "a16"), (*d16, "d16"), (*tfe, "tfe"), (*lwe, "lwe")] {
+            // LLVM's order: r128 a16 tfe lwe d16.
+            for (on, text) in [
+                (*r128 && !bvh, "r128"),
+                (*a16, "a16"),
+                (*tfe, "tfe"),
+                (*lwe, "lwe"),
+                (*d16, "d16"),
+            ] {
                 if on {
                     out.push(' ');
                     out.push_str(text);
@@ -305,11 +328,17 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
             lds,
             cache,
         } => {
-            let addr = addr.map_or("off".into(), |a| a.to_string());
+            // `*_addtid` has no address operand at all; elsewhere a missing
+            // VGPR address is written `off`.
+            let addr = match addr {
+                Some(a) => Some(a.to_string()),
+                None if name.contains("_addtid") => None,
+                None => Some("off".into()),
+            };
             out = join(
                 dst.iter()
                     .map(|o| o.to_string())
-                    .chain([addr])
+                    .chain(addr)
                     .chain(data.iter().map(|o| o.to_string()))
                     .chain(saddr.map(|o| match o {
                         Operand::Scalar { code: NULL, .. } => "off".into(),
@@ -335,7 +364,7 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
                 0..=7 => format!("mrt{target}"),
                 8 => "mrtz".into(),
                 9 => "null".into(),
-                12..=15 => format!("pos{}", target - 12),
+                12..=16 => format!("pos{}", target - 12),
                 20 => "prim".into(),
                 32..=63 => format!("param{}", target - 32),
                 _ => format!("<target {target}>"),
@@ -388,15 +417,32 @@ fn label(inst: &Instruction, imm: u16) -> String {
     format!("label_{target:04X}")
 }
 
-fn hwreg(imm: u16) -> String {
+/// `hwreg(...)` of an `s_getreg`/`s_setreg` immediate: register, bit offset, width.
+fn hwreg(imm: u16, target: GfxTarget) -> String {
     let (id, offset, size) = (imm & 0x3F, imm >> 6 & 0x1F, (imm >> 11 & 0x1F) + 1);
+    let gfx103 = target == GfxTarget::Gfx103x;
     let name = match id {
-        1 => "HW_REG_MODE".into(),
-        20 => "HW_REG_SHADER_FLAT_SCRATCH_LO".into(),
-        21 => "HW_REG_SHADER_FLAT_SCRATCH_HI".into(),
-        25 => "HW_REG_POPS_PACKER".into(),
-        _ => id.to_string(),
-    };
+        1 => Some("HW_REG_MODE"),
+        2 => Some("HW_REG_STATUS"),
+        3 => Some("HW_REG_TRAPSTS"),
+        5 => Some("HW_REG_GPR_ALLOC"),
+        6 => Some("HW_REG_LDS_ALLOC"),
+        7 => Some("HW_REG_IB_STS"),
+        15 => Some("HW_REG_SH_MEM_BASES"),
+        16 => Some("HW_REG_TBA_LO"),
+        17 => Some("HW_REG_TBA_HI"),
+        18 => Some("HW_REG_TMA_LO"),
+        19 => Some("HW_REG_TMA_HI"),
+        20 => Some("HW_REG_FLAT_SCR_LO"),
+        21 => Some("HW_REG_FLAT_SCR_HI"),
+        22 if !gfx103 => Some("HW_REG_XNACK_MASK"),
+        23 => Some("HW_REG_HW_ID1"),
+        24 => Some("HW_REG_HW_ID2"),
+        25 => Some("HW_REG_POPS_PACKER"),
+        29 if gfx103 => Some("HW_REG_SHADER_CYCLES"),
+        _ => None,
+    }
+    .map_or(id.to_string(), str::to_owned);
     if offset == 0 && size == 32 {
         format!("hwreg({name})")
     } else {
@@ -404,42 +450,163 @@ fn hwreg(imm: u16) -> String {
     }
 }
 
+/// `s_waitcnt` counters: the ones not at their maximum, or all three when none is.
 fn waitcnt(imm: u16) -> String {
     let vm = imm & 0xF | (imm >> 14) << 4;
     let exp = imm >> 4 & 7;
     let lgkm = imm >> 8 & 0x3F;
+    let all = vm == 0x3F && exp == 7 && lgkm == 0x3F;
     let mut parts = Vec::new();
-    if vm != 0x3F {
+    if vm != 0x3F || all {
         parts.push(format!("vmcnt({vm})"));
     }
-    if exp != 7 {
+    if exp != 7 || all {
         parts.push(format!("expcnt({exp})"));
     }
-    if lgkm != 0x3F {
+    if lgkm != 0x3F || all {
         parts.push(format!("lgkmcnt({lgkm})"));
-    }
-    if matches!(parts.len(), 0 | 3) {
-        return format!("0x{imm:04x}");
     }
     parts.join(" & ")
 }
 
+/// `s_waitcnt_depctr` fields (name, maximum = default, bit offset, width), as LLVM
+/// names them; `depctr_hold_cnt` exists from GFX10.3.
+const DEPCTR: [(&str, u16, u16, u16); 7] = [
+    ("depctr_hold_cnt", 1, 7, 1),
+    ("depctr_sa_sdst", 1, 0, 1),
+    ("depctr_va_vdst", 15, 12, 4),
+    ("depctr_va_sdst", 7, 9, 3),
+    ("depctr_va_ssrc", 1, 8, 1),
+    ("depctr_va_vcc", 1, 1, 1),
+    ("depctr_vm_vsrc", 7, 2, 3),
+];
+
+/// The non-default `s_waitcnt_depctr` fields (all of them when every one is at its
+/// default), or hex when bits outside the fields are set.
+fn depctr(imm: u16, target: GfxTarget) -> String {
+    let fields = DEPCTR
+        .iter()
+        .filter(|f| f.0 != "depctr_hold_cnt" || target == GfxTarget::Gfx103x);
+    let used = fields
+        .clone()
+        .fold(0u16, |m, &(_, max, shift, _)| m | max << shift);
+    if imm & !used != 0 {
+        return format!("0x{imm:x}");
+    }
+    let values: Vec<(&str, u16, bool)> = fields
+        .map(|&(name, max, shift, _)| (name, imm >> shift & max, imm >> shift & max == max))
+        .collect();
+    let all = values.iter().all(|v| v.2);
+    values
+        .iter()
+        .filter(|v| all || !v.2)
+        .map(|(name, val, _)| format!("{name}({val})"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `ds_swizzle_b32` offset in LLVM's `swizzle(...)` macro syntax.
+fn swizzle(imm: u16) -> String {
+    if imm >= 0xE000 {
+        return format!("swizzle(FFT,{})", imm & 0x1F);
+    }
+    if imm >= 0xC000 {
+        return format!("swizzle(ROTATE,{},{})", imm >> 10 & 1, imm >> 5 & 0x1F);
+    }
+    if imm & 0xFF00 == 0x8000 {
+        let lanes: Vec<String> = (0..4).map(|i| (imm >> (2 * i) & 3).to_string()).collect();
+        return format!("swizzle(QUAD_PERM,{})", lanes.join(","));
+    }
+    if imm & 0x8000 != 0 {
+        return imm.to_string();
+    }
+    let (and, or, xor) = (imm & 0x1F, imm >> 5 & 0x1F, imm >> 10 & 0x1F);
+    if and == 0x1F && or == 0 && xor.count_ones() == 1 {
+        return format!("swizzle(SWAP,{xor})");
+    }
+    if and == 0x1F && or == 0 && xor > 0 && (xor + 1).is_power_of_two() {
+        return format!("swizzle(REVERSE,{})", xor + 1);
+    }
+    let group = 0x20 - and;
+    if group > 1 && group.is_power_of_two() && or < group && xor == 0 {
+        return format!("swizzle(BROADCAST,{group},{or})");
+    }
+    // Per lane-ID bit, from the top: constant 0/1, kept (p) or inverted (i).
+    let (p0, p1) = (or ^ xor, (and | or) ^ xor);
+    let bits: String = (0..5)
+        .rev()
+        .map(|b| match (p0 >> b & 1, p1 >> b & 1) {
+            (0, 0) => '0',
+            (1, 1) => '1',
+            (0, _) => 'p',
+            _ => 'i',
+        })
+        .collect();
+    format!("swizzle(BITMASK_PERM,\"{bits}\")")
+}
+
+/// `sendmsg(...)` of an `s_sendmsg` immediate, as LLVM prints it: symbolic when
+/// the message, operation and stream are valid; numeric fields when the
+/// immediate holds nothing else; otherwise the raw number.
 fn sendmsg(imm: u16) -> String {
     let (msg, op, stream) = (imm & 0xF, imm >> 4 & 7, imm >> 8 & 3);
     let msg_name = match msg {
-        2 => "MSG_GS".into(),
-        3 => "MSG_GS_DONE".into(),
-        7 => "MSG_ORDERED_PS_DONE".into(),
-        9 => "MSG_GS_ALLOC_REQ".into(),
-        _ => msg.to_string(),
+        1 => Some("MSG_INTERRUPT"),
+        2 => Some("MSG_GS"),
+        3 => Some("MSG_GS_DONE"),
+        4 => Some("MSG_SAVEWAVE"),
+        5 => Some("MSG_STALL_WAVE_GEN"),
+        6 => Some("MSG_HALT_WAVES"),
+        7 => Some("MSG_ORDERED_PS_DONE"),
+        8 => Some("MSG_EARLY_PRIM_DEALLOC"),
+        9 => Some("MSG_GS_ALLOC_REQ"),
+        10 => Some("MSG_GET_DOORBELL"),
+        11 => Some("MSG_GET_DDID"),
+        15 => Some("MSG_SYSMSG"),
+        _ => None,
     };
-    let op_name = ["GS_OP_NOP", "GS_OP_CUT", "GS_OP_EMIT", "GS_OP_EMIT_CUT"]
-        .get(usize::from(op))
-        .map_or(op.to_string(), |s| s.to_string());
-    if msg == 3 && op == 0 {
-        format!("sendmsg({msg_name}, {op_name})")
-    } else {
-        format!("sendmsg({msg_name}, {op_name}, {stream})")
+    let gs = matches!(msg, 2 | 3);
+    let op_valid = match msg {
+        15 => (1..=4).contains(&op),
+        2 => op != 0,
+        3 => true,
+        _ => op == 0,
+    };
+    let stream_valid = match msg {
+        2 | 3 if op != 0 => true,
+        _ => stream == 0,
+    };
+    match msg_name {
+        Some(name) if op_valid && stream_valid && imm >> 10 == 0 => {
+            let op_name = if msg == 15 {
+                [
+                    "SYSMSG_OP_ECC_ERR_INTERRUPT",
+                    "SYSMSG_OP_REG_RD",
+                    "SYSMSG_OP_HOST_TRAP_ACK",
+                    "SYSMSG_OP_TTRACE_PC",
+                ][usize::from(op - 1)]
+            } else {
+                [
+                    "GS_OP_NOP",
+                    "GS_OP_CUT",
+                    "GS_OP_EMIT",
+                    "GS_OP_EMIT_CUT",
+                    "",
+                    "",
+                    "",
+                    "",
+                ][usize::from(op)]
+            };
+            if gs && op != 0 {
+                format!("sendmsg({name}, {op_name}, {stream})")
+            } else if gs || msg == 15 {
+                format!("sendmsg({name}, {op_name})")
+            } else {
+                format!("sendmsg({name})")
+            }
+        }
+        _ if imm & !0x3FF == 0 && imm & 0x80 == 0 => format!("sendmsg({msg}, {op}, {stream})"),
+        _ => imm.to_string(),
     }
 }
 
@@ -526,7 +693,7 @@ fn buffer_format(format: u8) -> String {
     ];
     NAMES
         .get(usize::from(format))
-        .map_or(format!("{format}"), |n| format!("BUF_FMT_{n}"))
+        .map_or(format!("{format}"), |n| format!("[BUF_FMT_{n}]"))
 }
 
 fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {
@@ -576,10 +743,6 @@ fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {
             if bit(v.neg, i) {
                 s = format!("-{s}");
             }
-            // v_permlane*: the opsel bits are fi and bound_ctrl.
-            if bit(v.opsel, i) && !name.starts_with("v_permlane") {
-                s = format!("sel_hi({s})");
-            }
         }
         s
     };
@@ -605,12 +768,22 @@ fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {
     }
     let omod = ["", "mul:2", "mul:4", "div:2"][usize::from(v.omod & 3)];
     if name.starts_with("v_permlane") {
+        // v_permlane*: the opsel bits are fi and bound_ctrl.
         if v.opsel & 1 != 0 {
             suffix("fi:1");
         }
         if v.opsel & 2 != 0 {
             suffix("bound_ctrl:1");
         }
+    } else if encoding != Encoding::Vop3p && v.opsel != 0 {
+        // VOP3 16-bit halves, LLVM syntax: one bit per source, then the
+        // destination (bit 3).
+        let n = v.src.len().min(3);
+        let mut bits: Vec<String> = (0..n)
+            .map(|i| u8::from(bit(v.opsel, i)).to_string())
+            .collect();
+        bits.push(u8::from(bit(v.opsel, 3)).to_string());
+        suffix(&format!("op_sel:[{}]", bits.join(",")));
     }
     if encoding == Encoding::Vop3p && !mix {
         // `-src` above covers a source negated in both halves; LLVM syntax
@@ -774,7 +947,7 @@ mod tests {
             ),
             (
                 [0xF498_0000, 0xFA00_0000],
-                "s_atc_probe 0, s[0:1], null",
+                "s_atc_probe 0, s[0:1], 0x000000",
                 Operand::Literal(0),
                 Operand::Scalar { code: 0, dwords: 2 },
             ),
@@ -786,7 +959,7 @@ mod tests {
             ),
             (
                 [0xF499_41C2, 0xFA00_0000],
-                "s_atc_probe 7, s[4:5], null",
+                "s_atc_probe 7, s[4:5], 0x000000",
                 Operand::Literal(7),
                 Operand::Scalar { code: 4, dwords: 2 },
             ),
@@ -917,13 +1090,146 @@ mod tests {
         );
     }
 
+    /// Text of the one instruction in `words`, decoded for `target` (wave32).
+    fn on(target: crate::isa::GfxTarget, words: &[u32]) -> String {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::isa::decode_instruction_for(&code, 0, target)
+            .unwrap()
+            .text(false)
+    }
+
+    /// Encodings and texts from LLVM's GFX10 disassembler tests
+    /// (`llvm/test/MC/Disassembler/AMDGPU`), in our syntax.
+    #[test]
+    fn llvm_operand_syntax() {
+        use crate::isa::GfxTarget::{Gfx101x, Gfx103x};
+        for (words, text) in [
+            // Scalar program control.
+            (&[0xBF81_0001][..], "s_endpgm 1"),
+            (&[0xBFA2_0000], "s_wait_idle"),
+            (
+                &[0xBF8C_0000],
+                "s_waitcnt vmcnt(0) & expcnt(0) & lgkmcnt(0)",
+            ),
+            (&[0xBF8C_C17F], "s_waitcnt lgkmcnt(1)"),
+            (
+                &[0xBF8C_FF7F],
+                "s_waitcnt vmcnt(63) & expcnt(7) & lgkmcnt(63)",
+            ),
+            (&[0xBFA3_FF1E], "s_waitcnt_depctr depctr_sa_sdst(0)"),
+            (
+                &[0xBFA3_ED1B],
+                "s_waitcnt_depctr depctr_va_vdst(14) depctr_va_sdst(6) depctr_vm_vsrc(6)",
+            ),
+            (&[0xBFA3_0020], "s_waitcnt_depctr 0x20"),
+            (&[0xBF90_1234], "s_sendmsg 4660"),
+            (&[0xBF90_0000], "s_sendmsg sendmsg(0, 0, 0)"),
+            (&[0xBF90_0122], "s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 1)"),
+            (&[0xBF90_0003], "s_sendmsg sendmsg(MSG_GS_DONE, GS_OP_NOP)"),
+            (&[0xBF90_0007], "s_sendmsg sendmsg(MSG_ORDERED_PS_DONE)"),
+            (
+                &[0xBF90_001F],
+                "s_sendmsg sendmsg(MSG_SYSMSG, SYSMSG_OP_ECC_ERR_INTERRUPT)",
+            ),
+            (
+                &[0xB900_C1D1],
+                "s_getreg_b32 s0, hwreg(HW_REG_TBA_HI, 7, 25)",
+            ),
+            // Memory operands.
+            (
+                &[0xF4A0_0001, 0xFA00_0064],
+                "s_dcache_discard s[2:3], 0x000064",
+            ),
+            (&[0xD866_0000, 0x0000_00FF], "ds_gws_init v255 gds"),
+            (
+                &[0xD8D0_FFFF, 0xFF03_0201],
+                "ds_wrap_rtn_b32 v255, v1, v2, v3 offset:65535",
+            ),
+            (
+                &[0xD8D4_0004, 0x0500_0001],
+                "ds_swizzle_b32 v5, v1 offset:swizzle(BITMASK_PERM,\"00p00\")",
+            ),
+            (
+                &[0xD8D4_FFFF, 0x0500_0001],
+                "ds_swizzle_b32 v5, v1 offset:swizzle(FFT,31)",
+            ),
+            (
+                &[0xD8D4_C420, 0x0500_0001],
+                "ds_swizzle_b32 v5, v1 offset:swizzle(ROTATE,1,1)",
+            ),
+            (
+                &[0xD8D4_801B, 0x0500_0001],
+                "ds_swizzle_b32 v5, v1 offset:swizzle(QUAD_PERM,3,2,1,0)",
+            ),
+            (
+                &[0xD8D4_041F, 0x0500_0001],
+                "ds_swizzle_b32 v5, v1 offset:swizzle(SWAP,1)",
+            ),
+            (
+                &[0xE030_0FFF, 0x0302_FF00],
+                "buffer_load_dword v255, off, s[8:11], s3 offset:4095",
+            ),
+            (
+                &[0xE8B0_0000, 0x8020_0000],
+                "tbuffer_load_format_d16_x v0, off, s[0:3], 0 format:[BUF_FMT_32_FLOAT]",
+            ),
+            (
+                &[0xDC30_A400, 0x0004_0002],
+                "global_load_dword v2, s[4:5] inst_offset:1024 lds",
+            ),
+            (
+                &[0xDC30_4000, 0x017F_0000],
+                "scratch_load_dword v1, off, off",
+            ),
+            (
+                &[0xDC58_8010, 0x017D_0000],
+                "global_load_dword_addtid v1, off inst_offset:16",
+            ),
+            // A16 packs coordinates, not the 32-bit derivatives: c, 4 grads, (x,y).
+            (
+                &[0xF1A8_0F08, 0x4040_0000],
+                "image_sample_c_cd v[0:3], v[0:5], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D a16",
+            ),
+            // VOP3 16-bit halves, the destination last.
+            (
+                &[0xD703_4005, 0x0202_0501],
+                "v_add_nc_u16 v5, v1, v2 op_sel:[0,0,1]",
+            ),
+            (
+                &[0xD54E_0805, 0x040E_0501],
+                "v_alignbit_b32 v5, v1, v2, v3 op_sel:[1,0,0,0]",
+            ),
+        ] {
+            assert_eq!(on(Gfx101x, words), text, "{words:08x?}");
+        }
+        // GFX10.3 adds depctr_hold_cnt (bit 7) and the BVH opcodes.
+        assert_eq!(
+            on(Gfx103x, &[0xBFA3_FF1F]),
+            "s_waitcnt_depctr depctr_hold_cnt(0)"
+        );
+        assert_eq!(on(Gfx101x, &[0xBFA3_FF9F]), "s_waitcnt_depctr 0xff9f");
+        assert_eq!(
+            on(
+                Gfx103x,
+                &[
+                    0xF198_9F07,
+                    0x0003_2732,
+                    0x1011_172E,
+                    0x1314_150F,
+                    0x0000_2825
+                ]
+            ),
+            "image_bvh_intersect_ray v[39:42], [v50, v46, v23, v17, v16, v15, v21, v20, v19, v37, v40], s[12:15]"
+        );
+    }
+
     #[test]
     fn image_d16_data_is_packed() {
         // Three f16 channels occupy two VGPRs; NSA lists the addresses.
         let words = [0xF09C_070A, 0x8024_0801, 0x0000_0005];
         assert_eq!(
             one(&words, true),
-            "image_sample_lz v[8:9], [v1,v5], s[16:23], s[4:7] dmask:0x7 dim:SQ_RSRC_IMG_2D d16"
+            "image_sample_lz v[8:9], [v1, v5], s[16:23], s[4:7] dmask:0x7 dim:SQ_RSRC_IMG_2D d16"
         );
         let code: Vec<u8> = words
             .iter()
