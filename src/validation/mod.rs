@@ -207,7 +207,16 @@ fn eval_expr(e: &IrExpr, state: &SimState) -> Result<SimValue, String> {
                 UnOp::Floor => SimValue::F32(v.as_f32().floor()),
                 UnOp::Ceil => SimValue::F32(v.as_f32().ceil()),
                 UnOp::Trunc => SimValue::F32(v.as_f32().trunc()),
-                UnOp::Frac => SimValue::F32(v.as_f32().fract()),
+                UnOp::Frac => {
+                    // GPU frac: below 1.0 for tiny negatives, NaN for NaN and infinities.
+                    let x = v.as_f32();
+                    let r = x - x.floor();
+                    SimValue::F32(if r.is_nan() {
+                        r
+                    } else {
+                        r.min(f32::from_bits(0x3F7F_FFFF))
+                    })
+                }
                 UnOp::Saturate => {
                     let f = v.as_f32();
                     // HLSL/DXIL saturate(NaN) == 0.0
@@ -217,13 +226,21 @@ fn eval_expr(e: &IrExpr, state: &SimState) -> Result<SimValue, String> {
                 UnOp::FToU => SimValue::U32(v.as_f32() as u32),
                 UnOp::IToF => SimValue::F32(v.as_i32() as f32),
                 UnOp::UToF => SimValue::F32(v.as_u32() as f32),
-                UnOp::F16ToF32 | UnOp::F32ToF16 => SimValue::F32(v.as_f32()),
+                UnOp::F16ToF32 => SimValue::F32(crate::interp::f16_to_f32(v.as_u32() as u16)),
+                UnOp::F32ToF16 => {
+                    SimValue::U32(u32::from(crate::interp::f32_to_f16(v.as_f32(), false)))
+                }
+                UnOp::AsInt => SimValue::I32(v.as_u32() as i32),
+                UnOp::AsUint => SimValue::U32(v.as_u32()),
+                UnOp::AsFloat => SimValue::F32(f32::from_bits(v.as_u32())),
             })
         }
         IrExpr::Binary(op, a, b) => {
             let va = eval_expr(a, state)?;
             let vb = eval_expr(b, state)?;
             let prefer_float = matches!(va, SimValue::F32(_)) || matches!(vb, SimValue::F32(_));
+            // Integer compares and min/max are signed when an operand is.
+            let signed = matches!(va, SimValue::I32(_)) || matches!(vb, SimValue::I32(_));
             Ok(match op {
                 BinOp::Add if prefer_float => SimValue::F32(va.as_f32() + vb.as_f32()),
                 BinOp::Add => SimValue::U32(va.as_u32().wrapping_add(vb.as_u32())),
@@ -236,8 +253,10 @@ fn eval_expr(e: &IrExpr, state: &SimState) -> Result<SimValue, String> {
                     SimValue::U32(va.as_u32().checked_div(vb.as_u32()).unwrap_or(u32::MAX))
                 }
                 BinOp::Min if prefer_float => SimValue::F32(ieee_min(va.as_f32(), vb.as_f32())),
+                BinOp::Min if signed => SimValue::I32(va.as_i32().min(vb.as_i32())),
                 BinOp::Min => SimValue::U32(va.as_u32().min(vb.as_u32())),
                 BinOp::Max if prefer_float => SimValue::F32(ieee_max(va.as_f32(), vb.as_f32())),
+                BinOp::Max if signed => SimValue::I32(va.as_i32().max(vb.as_i32())),
                 BinOp::Max => SimValue::U32(va.as_u32().max(vb.as_u32())),
                 BinOp::BitAnd => SimValue::U32(va.as_u32() & vb.as_u32()),
                 BinOp::BitOr => SimValue::U32(va.as_u32() | vb.as_u32()),
@@ -250,13 +269,17 @@ fn eval_expr(e: &IrExpr, state: &SimState) -> Result<SimValue, String> {
                 BinOp::Ne if prefer_float => SimValue::Bool(va.as_f32() != vb.as_f32()),
                 BinOp::Ne => SimValue::Bool(va.as_u32() != vb.as_u32()),
                 BinOp::Lt if prefer_float => SimValue::Bool(va.as_f32() < vb.as_f32()),
-                BinOp::Lt => SimValue::Bool(va.as_i32() < vb.as_i32()),
+                BinOp::Lt if signed => SimValue::Bool(va.as_i32() < vb.as_i32()),
+                BinOp::Lt => SimValue::Bool(va.as_u32() < vb.as_u32()),
                 BinOp::Le if prefer_float => SimValue::Bool(va.as_f32() <= vb.as_f32()),
-                BinOp::Le => SimValue::Bool(va.as_i32() <= vb.as_i32()),
+                BinOp::Le if signed => SimValue::Bool(va.as_i32() <= vb.as_i32()),
+                BinOp::Le => SimValue::Bool(va.as_u32() <= vb.as_u32()),
                 BinOp::Gt if prefer_float => SimValue::Bool(va.as_f32() > vb.as_f32()),
-                BinOp::Gt => SimValue::Bool(va.as_i32() > vb.as_i32()),
+                BinOp::Gt if signed => SimValue::Bool(va.as_i32() > vb.as_i32()),
+                BinOp::Gt => SimValue::Bool(va.as_u32() > vb.as_u32()),
                 BinOp::Ge if prefer_float => SimValue::Bool(va.as_f32() >= vb.as_f32()),
-                BinOp::Ge => SimValue::Bool(va.as_i32() >= vb.as_i32()),
+                BinOp::Ge if signed => SimValue::Bool(va.as_i32() >= vb.as_i32()),
+                BinOp::Ge => SimValue::Bool(va.as_u32() >= vb.as_u32()),
             })
         }
         IrExpr::Fma(a, b, c) => {
@@ -299,6 +322,9 @@ fn ieee_min(a: f32, b: f32) -> f32 {
         b
     } else if b.is_nan() {
         a
+    } else if a == b {
+        // -0 is below +0.
+        f32::from_bits(a.to_bits() | b.to_bits())
     } else {
         a.min(b)
     }
@@ -309,6 +335,9 @@ fn ieee_max(a: f32, b: f32) -> f32 {
         b
     } else if b.is_nan() {
         a
+    } else if a == b {
+        // +0 is above -0.
+        f32::from_bits(a.to_bits() & b.to_bits())
     } else {
         a.max(b)
     }

@@ -504,9 +504,15 @@ fn inline_and_fold(
     fold_idioms(resolved)
 }
 
+/// `e` is the float constant `target`, bit for bit (so -0.0 is not 0.0).
 fn is_f(e: &IrExpr, target: f32) -> bool {
-    matches!(e, IrExpr::ConstF32(f) if (*f - target).abs() < 1e-6)
-        || (target == 0.0 && matches!(e, IrExpr::ConstU32(0) | IrExpr::ConstI32(0)))
+    matches!(e, IrExpr::ConstF32(f) if f.to_bits() == target.to_bits())
+}
+
+/// `e` is the integer constant `k`.
+fn is_int(e: &IrExpr, k: u32) -> bool {
+    matches!(e, IrExpr::ConstU32(x) if *x == k)
+        || matches!(e, IrExpr::ConstI32(x) if *x as u32 == k)
 }
 
 fn fold_idioms(e: IrExpr) -> IrExpr {
@@ -559,10 +565,11 @@ fn fold_idioms(e: IrExpr) -> IrExpr {
             IrExpr::Binary(BinOp::Max, a, b)
         }
         IrExpr::Binary(BinOp::Add, a, b) => {
-            if is_f(&b, 0.0) {
+            // x + -0.0 is x for every x; x + 0.0 is not (-0.0 + 0.0 = 0.0).
+            if is_f(&b, -0.0) || is_int(&b, 0) {
                 return *a;
             }
-            if is_f(&a, 0.0) {
+            if is_f(&a, -0.0) || is_int(&a, 0) {
                 return *b;
             }
             if let IrExpr::Binary(BinOp::Mul, mul_l, t) = &*a
@@ -584,29 +591,28 @@ fn fold_idioms(e: IrExpr) -> IrExpr {
             IrExpr::Binary(BinOp::Add, a, b)
         }
         IrExpr::Binary(BinOp::Sub, a, b) => {
-            if is_f(&b, 0.0) {
+            if is_f(&b, 0.0) || is_int(&b, 0) {
                 return *a;
             }
             IrExpr::Binary(BinOp::Sub, a, b)
         }
         IrExpr::Binary(BinOp::Mul, a, b) => {
-            if is_f(&b, 1.0) {
+            if is_f(&b, 1.0) || is_int(&b, 1) {
                 return *a;
             }
-            if is_f(&a, 1.0) {
+            if is_f(&a, 1.0) || is_int(&a, 1) {
                 return *b;
             }
-            if is_f(&a, 0.0) || is_f(&b, 0.0) {
-                return IrExpr::ConstF32(0.0);
+            // Only an integer product is zero whatever the other side is
+            // (a float one is NaN for an infinity or NaN, and keeps signs).
+            if is_int(&a, 0) || is_int(&b, 0) {
+                return IrExpr::ConstU32(0);
             }
             IrExpr::Binary(BinOp::Mul, a, b)
         }
         IrExpr::Fma(a, b, c) => {
-            if is_f(&c, 0.0) {
+            if is_f(&c, -0.0) {
                 return fold_idioms(IrExpr::Binary(BinOp::Mul, a, b));
-            }
-            if is_f(&a, 0.0) || is_f(&b, 0.0) {
-                return *c;
             }
             IrExpr::Fma(a, b, c)
         }

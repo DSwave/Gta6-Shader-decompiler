@@ -27,7 +27,7 @@ See [Execution and validation](EXECUTION_AND_VALIDATION.md) for the current hard
 ## 2. Explicit Scope, Validation & Honest Limitations
 
 1. **Software Simulation vs Live Hardware**:
-   - `interp`, `debugger`, and `replay` execute deterministic CPU software simulation over decoded RDNA2 instructions. Unimplemented instructions (such as hardware `Mimg` BVH ray traversal `image_bvh*_intersect_ray`, `VOP3P` packed math, `DPP`/`SDWA` micro-modifiers, or unmapped opcodes) fail explicitly with `InterpError::UnsupportedInstruction`.
+   - `interp`, `debugger`, and `replay` execute deterministic CPU software simulation over decoded RDNA2 instructions. Unimplemented instructions (such as `Mimg` image access and BVH ray traversal `image_bvh*_intersect_ray`, scratch, GDS, swizzled or formatted buffer access, buffer `lds`/`tfe` modes, or unmapped opcodes) fail explicitly with `InterpError::UnsupportedInstruction`. `VOP3P` packed math, `DPP`, `SDWA` and VOP3 `op_sel` are executed.
 2. **Formal Symbolic & SMT Scope**:
    - `symbolic::check_equivalence` proves equivalence strictly for modeled 32-bit integer/bitvector/boolean expressions (`QF_BV32`).
    - Expressions involving unmodeled IEEE FP rounding, transcendentals, or opaque memory intrinsics explicitly return `EquivalenceOutcome::OutsideSupportedScope`.

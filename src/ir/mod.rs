@@ -105,6 +105,13 @@ pub enum UnOp {
     UToF,
     F16ToF32,
     F32ToF16,
+    /// The same bits as a signed integer (HLSL `asint`), for signed shifts,
+    /// compares and min/max.
+    AsInt,
+    /// The same bits as an unsigned integer (HLSL `asuint`).
+    AsUint,
+    /// The same bits as a float (HLSL `asfloat`).
+    AsFloat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -414,6 +421,9 @@ pub fn fmt_ir_expr(e: &IrExpr) -> String {
                 UnOp::IToF | UnOp::UToF => format!("(float)({xs})"),
                 UnOp::F16ToF32 => format!("f16tof32({xs})"),
                 UnOp::F32ToF16 => format!("f32tof16({xs})"),
+                UnOp::AsInt => format!("asint({xs})"),
+                UnOp::AsUint => format!("asuint({xs})"),
+                UnOp::AsFloat => format!("asfloat({xs})"),
             }
         }
         IrExpr::Binary(op, a, b) => {
@@ -482,10 +492,39 @@ pub fn fmt_f32(f: f32) -> String {
     if !f.is_finite() {
         return format!("asfloat({:#x}u)", f.to_bits());
     }
-    if (f - f.round()).abs() < 1e-6 && f.abs() < 1e6 {
-        format!("{:.1}", f)
+    // Exact: whole numbers below 2^24 print as such, everything else as the
+    // shortest decimal that reads back to the same bits.
+    if f == f.trunc() && f.abs() < 16_777_216.0 {
+        format!("{f:.1}")
     } else {
-        let s = format!("{f:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned() + "f"
+        format!("{f:?}f")
+    }
+}
+
+#[cfg(test)]
+mod fmt_tests {
+    use super::fmt_f32;
+
+    #[test]
+    fn float_constants_read_back_exactly() {
+        for bits in [
+            0x3E9A_209Bu32, // log10(2)
+            0x3F80_0001,    // the next float after 1.0
+            0x3400_0000,    // 2^-23
+            0x0000_0001,    // the smallest denormal
+            0x7F7F_FFFF,    // f32::MAX
+            0xBF00_0000,
+            0x4B7F_FFFF,
+            0x4C00_0001,
+        ] {
+            let f = f32::from_bits(bits);
+            let s = fmt_f32(f);
+            let parsed: f32 = s.trim_end_matches('f').parse().unwrap();
+            assert_eq!(parsed.to_bits(), bits, "{s}");
+        }
+        assert_eq!(fmt_f32(2.0), "2.0");
+        assert_eq!(fmt_f32(-0.0), "-0.0");
+        assert_eq!(fmt_f32(0.5), "0.5f");
+        assert_eq!(fmt_f32(f32::INFINITY), "asfloat(0x7f800000u)");
     }
 }

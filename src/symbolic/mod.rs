@@ -263,6 +263,9 @@ fn lift_ir_to_sym(e: &IrExpr, env: &HashMap<u32, SymExpr>) -> SymExpr {
                 UnOp::UToF => "UToF",
                 UnOp::F16ToF32 => "F16ToF32",
                 UnOp::F32ToF16 => "F32ToF16",
+                UnOp::AsInt => "AsInt",
+                UnOp::AsUint => "AsUint",
+                UnOp::AsFloat => "AsFloat",
             };
             SymExpr::Unary(op_s.to_owned(), Box::new(inner))
         }

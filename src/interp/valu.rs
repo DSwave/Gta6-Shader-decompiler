@@ -906,7 +906,14 @@ fn med3_f(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
-pub(crate) fn f16_to_f32(h: u16) -> f32 {
+/// `x - floor(x)`, at most `below_one`, NaN for NaN and infinities.
+fn fract_below(x: f32, below_one: f32) -> f32 {
+    let r = x - x.floor();
+    if r.is_nan() { r } else { r.min(below_one) }
+}
+
+/// The f32 of an IEEE half.
+pub fn f16_to_f32(h: u16) -> f32 {
     let sign = if h >> 15 != 0 { -1.0f32 } else { 1.0 };
     let exp = h >> 10 & 0x1F;
     let man = u32::from(h & 0x3FF);
@@ -919,7 +926,7 @@ pub(crate) fn f16_to_f32(h: u16) -> f32 {
 }
 
 /// f32 to f16, rounding to nearest even or toward zero.
-pub(crate) fn f32_to_f16(f: f32, toward_zero: bool) -> u16 {
+pub fn f32_to_f16(f: f32, toward_zero: bool) -> u16 {
     let sign = ((f.to_bits() >> 16) & 0x8000) as u16;
     if f.is_nan() {
         return sign | 0x7E00 | ((f.to_bits() >> 13) & 0x1FF) as u16;
@@ -1103,9 +1110,9 @@ fn lane_op(l: &Lane) -> Result<(Out, Option<bool>), InterpError> {
         "v_ceil_f32" | "v_ceil_f16" => unary_f(f32::ceil),
         "v_trunc_f32" | "v_trunc_f16" => unary_f(f32::trunc),
         "v_rndne_f32" | "v_rndne_f16" => unary_f(f32::round_ties_even),
-        // x - floor(x), kept below 1.0.
-        "v_fract_f32" => unary_f(|x| (x - x.floor()).min(f32::from_bits(0x3F7F_FFFF))),
-        "v_fract_f16" => unary_f(|x| (x - x.floor()).min(f16_to_f32(0x3BFF))),
+        // x - floor(x), kept below 1.0; NaN (also for an infinity) stays NaN.
+        "v_fract_f32" => unary_f(|x| fract_below(x, f32::from_bits(0x3F7F_FFFF))),
+        "v_fract_f16" => unary_f(|x| fract_below(x, f16_to_f32(0x3BFF))),
         "v_frexp_mant_f32" => unary_f(|x| {
             if x.is_nan() || x.is_infinite() || x == 0.0 {
                 x
@@ -1255,9 +1262,12 @@ fn lane_op(l: &Lane) -> Result<(Out, Option<bool>), InterpError> {
         "v_rndne_f64" => none(f64r(l.f64(0)?.round_ties_even())),
         "v_fract_f64" => {
             let x = l.f64(0)?;
-            none(f64r(
-                (x - x.floor()).min(f64::from_bits(0x3FEF_FFFF_FFFF_FFFF)),
-            ))
+            let r = x - x.floor();
+            none(f64r(if r.is_nan() {
+                r
+            } else {
+                r.min(f64::from_bits(0x3FEF_FFFF_FFFF_FFFF))
+            }))
         }
         "v_cvt_f64_f32" => none(f64r(f64::from(l.f32(0)?))),
         "v_cvt_f32_f64" => none(f32r(l.f64(0)? as f32)),

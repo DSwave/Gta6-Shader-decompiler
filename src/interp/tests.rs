@@ -587,3 +587,304 @@ fn buffer_index_stride_and_range_checks() {
         "the second dword is past 32 bytes"
     );
 }
+
+/// The lifted IR, evaluated per lane, against the interpreter on the same
+/// instructions and bit patterns: catches lifts that change a value's bits.
+mod lift_matches_interpreter {
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    use super::*;
+    use crate::DecompiledShader;
+    use crate::container::metadata::DxbcMetadata;
+    use crate::container::native::HwStage;
+    use crate::container::{LoadedShader, ShaderBackend, XboxContainerFacts};
+    use crate::validation::{SimValue, eval_ir_lane};
+
+    fn lift(words: &[u32]) -> DecompiledShader {
+        let mut all = words.to_vec();
+        all.push(ENDPGM);
+        DecompiledShader::from_loaded(LoadedShader {
+            id: "diff".into(),
+            display_name: "diff".into(),
+            source_path: Path::new("diff.rdna2").to_path_buf(),
+            container_offset: 0,
+            program_index: 0,
+            backend: ShaderBackend::NativeRdna2,
+            target: Default::default(),
+            metadata: DxbcMetadata::default(),
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            sgprs: 16,
+            lds_bytes: 0,
+            cs_threads: Some([32, 1, 1]),
+            user_sgprs: Some(2),
+            is_spilled_user_data: false,
+            xbox_facts: XboxContainerFacts::default(),
+            native: None,
+            raw_code: all.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        })
+        .unwrap()
+    }
+
+    /// v3 after `words` with v0..v2 = `x`, by the interpreter and by the IR,
+    /// and the interpreter's v4.
+    fn both(words: &[u32], dec: &DecompiledShader, x: [u32; 3]) -> (u32, u32, Option<u32>) {
+        let regs: Vec<_> = (0..3).map(|r| ((r as u8, 0u8), x[r])).collect();
+        let i = run(words, &regs, 1);
+        let (hw, v4) = (vgpr(&i, 3, 0), vgpr(&i, 4, 0));
+        let inputs: HashMap<String, SimValue> = ["tid.x", "tid.y", "tid.z"]
+            .iter()
+            .zip(x)
+            .map(|(n, v)| ((*n).to_owned(), SimValue::U32(v)))
+            .collect();
+        let st = eval_ir_lane(&dec.ir_exact, &dec.cfg, inputs, 32, 0, 1, 64).unwrap();
+        let last = dec
+            .ir_exact
+            .values
+            .iter()
+            .filter(|(_, m)| m.reg_hint == "v3")
+            .map(|(id, _)| *id)
+            .max();
+        (
+            hw,
+            v4,
+            last.and_then(|id| st.ssa.get(&id)).map(|v| v.as_u32()),
+        )
+    }
+
+    fn samples() -> Vec<[u32; 3]> {
+        let special = [
+            0u32,
+            1,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0xFFFF_FFFF,
+            0x0000_00FF,
+            0x0001_0000,
+            f(1.0),
+            f(-1.5),
+            f(0.25),
+            f(3.75),
+            f(-1e9),
+            f(4e9),
+            f(-0.0),
+            f(f32::INFINITY),
+        ];
+        let mut out = Vec::new();
+        let mut s = 0x9E37_79B9u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        for &a in &special {
+            for &b in &special {
+                out.push([a, b, special[(a ^ b) as usize % special.len()]]);
+            }
+        }
+        for _ in 0..200 {
+            // Random bits, and random normal floats.
+            out.push([next(), next(), next()]);
+            let fl = |r: u32| (r & 0x807F_FFFF) | ((0x3C00_0000 + (r % 0x0800_0000)) & 0x7F80_0000);
+            out.push([fl(next()), fl(next()), fl(next())]);
+        }
+        out
+    }
+
+    fn is_nan(x: u32) -> bool {
+        f32::from_bits(x).is_nan()
+    }
+
+    fn check(label: &str, words: &[u32], float_result: bool) {
+        let dec = lift(words);
+        for x in samples() {
+            let (hw, v4, ir) = both(words, &dec, x);
+            let ir = ir.unwrap_or_else(|| panic!("{label}: v3 not lifted"));
+            // A NaN's payload is not defined in HLSL: skip a NaN in between.
+            if words.len() > 1 && is_nan(v4) {
+                continue;
+            }
+            if float_result && is_nan(hw) && is_nan(ir) {
+                continue;
+            }
+            assert_eq!(
+                hw, ir,
+                "{label} with {x:08x?}: interpreter {hw:#x}, IR {ir:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn three_source_ops() {
+        let ops = [
+            ("v_add3_u32", false),
+            ("v_lshl_add_u32", false),
+            ("v_add_lshl_u32", false),
+            ("v_and_or_b32", false),
+            ("v_or3_b32", false),
+            ("v_xor3_b32", false),
+            ("v_xad_u32", false),
+            ("v_lshl_or_b32", false),
+            ("v_mad_u32_u24", false),
+            ("v_fma_f32", true),
+        ];
+        for (name, fl) in ops {
+            let w = vop3(name, 3, [v(0), v(1), v(2)], 0, 0);
+            check(name, &w, fl);
+        }
+    }
+
+    #[test]
+    fn two_source_ops() {
+        let ops = [
+            ("v_add_nc_u32", false),
+            ("v_sub_nc_u32", false),
+            ("v_subrev_nc_u32", false),
+            ("v_mul_lo_u32", false),
+            ("v_mul_u32_u24", false),
+            ("v_min_u32", false),
+            ("v_max_u32", false),
+            ("v_min_i32", false),
+            ("v_max_i32", false),
+            ("v_and_b32", false),
+            ("v_or_b32", false),
+            ("v_xor_b32", false),
+            ("v_lshlrev_b32", false),
+            ("v_lshrrev_b32", false),
+            ("v_ashrrev_i32", false),
+            ("v_add_f32", true),
+            ("v_sub_f32", true),
+            ("v_subrev_f32", true),
+            ("v_mul_f32", true),
+            ("v_min_f32", true),
+            ("v_max_f32", true),
+        ];
+        for (name, fl) in ops {
+            let w = vop3(name, 3, [v(0), v(1), 0], 0, 0);
+            check(name, &w, fl);
+        }
+    }
+
+    #[test]
+    fn one_source_ops() {
+        let ops = [
+            ("v_mov_b32", false),
+            ("v_not_b32", false),
+            ("v_cvt_f32_u32", true),
+            ("v_cvt_f32_i32", true),
+            ("v_cvt_f32_ubyte1", true),
+            ("v_cvt_f32_ubyte3", true),
+            ("v_floor_f32", true),
+            ("v_ceil_f32", true),
+            ("v_trunc_f32", true),
+            ("v_fract_f32", true),
+            ("v_cvt_u32_f32", false),
+            ("v_cvt_i32_f32", false),
+        ];
+        for (name, fl) in ops {
+            check(name, &[vop1(name, 3, v(0))], fl);
+        }
+    }
+
+    #[test]
+    fn values_keep_their_bits_across_types() {
+        // An integer result used as a float, and a float used as an integer.
+        let add = vop3("v_add_nc_u32", 4, [v(0), v(1), 0], 0, 0);
+        let fadd = vop2("v_add_f32", 3, v(4), 2);
+        check("u32 -> f32", &[add[0], add[1], fadd], true);
+        let mul = vop2("v_mul_f32", 4, v(0), 1);
+        let and = vop2("v_and_b32", 3, v(4), 2);
+        check("f32 -> b32", &[mul, and], false);
+        let sh = vop2("v_ashrrev_i32", 3, v(1), 4);
+        check("f32 -> i32", &[mul, sh], false);
+        // An integer inline constant in a float operand is a bit pattern.
+        check("f32 + int const", &[vop2("v_add_f32", 3, 129, 0)], true);
+    }
+
+    #[test]
+    fn selects_and_compares() {
+        for cmp in [
+            "v_cmp_lt_u32",
+            "v_cmp_lt_i32",
+            "v_cmp_gt_i32",
+            "v_cmp_lg_f32",
+            "v_cmp_nge_f32",
+            "v_cmp_o_f32",
+            "v_cmp_neq_f32",
+            "v_cmp_ge_u32",
+        ] {
+            let words = [vopc(cmp, v(0), 1), vop2("v_cndmask_b32", 3, v(2), 0)];
+            check(cmp, &words, false);
+        }
+    }
+
+    #[test]
+    fn sdwa_selects_extend_bits() {
+        // Second word: SRC0 v0, DST_SEL, DST_UNUSED pad, SRC0_SEL/SEXT, SRC1_SEL/SEXT.
+        let sdwa = |dst_sel: u32, s0: u32, s0x: u32, s1: u32, s1x: u32| {
+            dst_sel << 8 | s0 << 16 | s0x << 19 | s1 << 24 | s1x << 27
+        };
+        let cases = [
+            (
+                "v_cvt_f32_i32 word1 sext",
+                vop1("v_cvt_f32_i32", 3, 249),
+                sdwa(6, 5, 1, 6, 0),
+                true,
+            ),
+            (
+                "v_cvt_f32_u32 byte1",
+                vop1("v_cvt_f32_u32", 3, 249),
+                sdwa(6, 1, 0, 6, 0),
+                true,
+            ),
+            (
+                "v_cvt_f32_ubyte0 byte2",
+                vop1("v_cvt_f32_ubyte0", 3, 249),
+                sdwa(6, 2, 0, 6, 0),
+                true,
+            ),
+            (
+                "v_cvt_f32_f16 word1",
+                vop1("v_cvt_f32_f16", 3, 249),
+                sdwa(6, 5, 0, 6, 0),
+                true,
+            ),
+            (
+                "v_cvt_f16_f32 to word1",
+                vop1("v_cvt_f16_f32", 3, 249),
+                sdwa(5, 6, 0, 6, 0),
+                false,
+            ),
+            (
+                "v_mul_f32 word1",
+                vop2("v_mul_f32", 3, 249, 1),
+                sdwa(6, 5, 0, 6, 0),
+                true,
+            ),
+            (
+                "v_add_nc_u32 bytes",
+                vop2("v_add_nc_u32", 3, 249, 1),
+                sdwa(4, 1, 0, 4, 1),
+                false,
+            ),
+            (
+                "v_and_b32 byte3 sext",
+                vop2("v_and_b32", 3, 249, 1),
+                sdwa(6, 3, 1, 0, 0),
+                false,
+            ),
+        ];
+        for (label, w0, w1, fl) in cases {
+            let dec = lift(&[w0, w1]);
+            assert!(
+                dec.hlsl_recompilable.unsupported_for_dxc.is_empty(),
+                "{label}: {:?}",
+                dec.hlsl_recompilable.unsupported_for_dxc
+            );
+            check(label, &[w0, w1], fl);
+        }
+    }
+}

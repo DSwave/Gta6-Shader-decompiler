@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::analysis::ShaderAnalysis;
@@ -55,6 +55,7 @@ pub fn decompile_to_hlsl(
         multi_block_vars: find_cross_block_values(ir),
         visited_blocks: HashSet::new(),
         active_loops: HashSet::new(),
+        hoisted_conds: HashMap::new(),
         spans: Vec::new(),
         unsupported_for_dxc: Vec::new(),
         out: String::with_capacity(8192),
@@ -459,6 +460,9 @@ struct EmitCtx<'a> {
     multi_block_vars: HashSet<u32>,
     visited_blocks: HashSet<usize>,
     active_loops: HashSet<usize>,
+    /// Branch conditions saved to a variable before a block's phi copies,
+    /// which may overwrite values the condition reads.
+    hoisted_conds: HashMap<usize, String>,
     spans: Vec<SourceLineSpan>,
     unsupported_for_dxc: Vec<String>,
     out: String,
@@ -513,11 +517,11 @@ impl<'a> EmitCtx<'a> {
                 Some(b.start_offset),
                 &format!("case {}u: {{", b.id),
             );
-            self.emit_block_stmts(&self.ir.blocks[b.id], 3);
+            self.emit_block(b.id, 3);
             if b.ends_with_endpgm {
                 self.emit_line(3, b.id, None, "return;");
             } else if let Some((taken, not_taken)) = split_cond_succs(&b.succs) {
-                let cond_s = fmt_block_cond(&self.ir.blocks[b.id]);
+                let cond_s = self.block_cond(b.id);
                 self.emit_line(
                     3,
                     b.id,
@@ -564,11 +568,11 @@ impl<'a> EmitCtx<'a> {
                     &format!("while (true) {{ // Loop B{b}"),
                 );
                 self.visited_blocks.insert(b);
-                self.emit_block_stmts(&self.ir.blocks[b], indent + 1);
+                self.emit_block(b, indent + 1);
 
                 let succs = &self.cfg.blocks[b].succs;
                 if let Some((taken, not_taken)) = split_cond_succs(succs) {
-                    let cond_s = fmt_block_cond(&self.ir.blocks[b]);
+                    let cond_s = self.block_cond(b);
                     if !l.body.contains(&taken) {
                         self.emit_line(indent + 1, b, None, &format!("if ({cond_s}) {{ break; }}"));
                         self.emit_region(not_taken, Some(b), indent + 1);
@@ -597,7 +601,7 @@ impl<'a> EmitCtx<'a> {
             }
 
             self.visited_blocks.insert(b);
-            self.emit_block_stmts(&self.ir.blocks[b], indent);
+            self.emit_block(b, indent);
 
             if self.cfg.blocks[b].ends_with_endpgm {
                 self.emit_line(indent, b, None, "return;");
@@ -632,7 +636,7 @@ impl<'a> EmitCtx<'a> {
 
         if let Some((taken, not_taken)) = split_cond_succs(succs) {
             let merge = self.cfg.ipdom.get(bid).copied().flatten().or(stop_at);
-            let cond_s = fmt_block_cond(&self.ir.blocks[bid]);
+            let cond_s = self.block_cond(bid);
 
             let has_then = Some(taken) != merge && !self.visited_blocks.contains(&taken);
             let has_else = Some(not_taken) != merge && !self.visited_blocks.contains(&not_taken);
@@ -657,6 +661,78 @@ impl<'a> EmitCtx<'a> {
             }
         }
         None
+    }
+
+    fn block_cond(&self, bid: usize) -> String {
+        self.hoisted_conds
+            .get(&bid)
+            .cloned()
+            .unwrap_or_else(|| fmt_block_cond(&self.ir.blocks[bid]))
+    }
+
+    /// A block's statements, then the values its successors' phis take from it.
+    fn emit_block(&mut self, bid: usize, indent: usize) {
+        self.emit_block_stmts(&self.ir.blocks[bid], indent);
+        self.emit_phi_copies(bid, indent);
+    }
+
+    /// Phi variables are assigned on the way out of each predecessor. The
+    /// copies are parallel: when one reads another phi being assigned here,
+    /// all go through temporaries first.
+    fn emit_phi_copies(&mut self, bid: usize, indent: usize) {
+        let mut targets: Vec<usize> = self.cfg.blocks[bid].succs.iter().map(|e| e.to).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        let mut copies: Vec<(u32, &IrType, u32)> = Vec::new();
+        for t in targets {
+            for st in &self.ir.blocks[t].stmts {
+                if let IrStmt::Phi {
+                    dst, ty, incoming, ..
+                } = st
+                    && let Some(&(_, src)) = incoming.iter().find(|&&(p, _)| p == bid)
+                    && src != *dst
+                {
+                    copies.push((dst.0, ty, src.0));
+                }
+            }
+        }
+        if copies.is_empty() {
+            return;
+        }
+        if split_cond_succs(&self.cfg.blocks[bid].succs).is_some() {
+            let cond = fmt_block_cond(&self.ir.blocks[bid]);
+            self.emit_line(indent, bid, None, &format!("bool c{bid} = {cond};"));
+            self.hoisted_conds.insert(bid, format!("c{bid}"));
+        }
+        let dsts: HashSet<u32> = copies.iter().map(|c| c.0).collect();
+        let staged = copies.iter().any(|c| dsts.contains(&c.2));
+        for &(dst, ty, src) in &copies {
+            let value = self.retyped(src, ty);
+            if staged {
+                let name = ty.hlsl_name();
+                self.emit_line(indent, bid, None, &format!("{name} p{dst} = {value};"));
+            } else {
+                self.emit_line(indent, bid, None, &format!("t{dst} = {value}; // phi"));
+            }
+        }
+        if staged {
+            for &(dst, ..) in &copies {
+                self.emit_line(indent, bid, None, &format!("t{dst} = p{dst}; // phi"));
+            }
+        }
+    }
+
+    /// `t{src}` as a `ty`, keeping its bits.
+    fn retyped(&self, src: u32, ty: &IrType) -> String {
+        let from = self.ir.values.get(&src).map(|m| &m.ty);
+        let v = format!("t{src}");
+        match (from, ty) {
+            (Some(IrType::U32 | IrType::I32), IrType::F32) => format!("asfloat({v})"),
+            (Some(IrType::F32), IrType::U32) => format!("asuint({v})"),
+            (Some(IrType::F32), IrType::I32) => format!("asint({v})"),
+            (Some(IrType::U32 | IrType::I32 | IrType::U64), IrType::Bool) => format!("({v} != 0)"),
+            _ => v,
+        }
     }
 
     fn emit_block_stmts(&mut self, block: &IrBlock, indent: usize) {
@@ -806,8 +882,21 @@ impl<'a> EmitCtx<'a> {
     }
 }
 
+/// Whether an intrinsic or effect has no HLSL spelling: everything named
+/// after an ISA opcode, and the lifter's own placeholders.
 fn is_non_dxc_intrinsic(op: &str) -> bool {
-    op.contains("bvh")
+    [
+        "v_",
+        "s_",
+        "ds_",
+        "image_",
+        "tbuffer_",
+        "scratch_",
+        "lane_mask_bit",
+    ]
+    .iter()
+    .any(|p| op.starts_with(p))
+        || op.contains("bvh")
         || op.starts_with("global_")
         || op.starts_with("flat_")
         || op.starts_with("buffer_")
@@ -873,6 +962,9 @@ fn fmt_hlsl_expr(e: &IrExpr, top_level: bool, mode: DecompileMode) -> String {
                 UnOp::IToF | UnOp::UToF => format!("(float){inner}"),
                 UnOp::F16ToF32 => format!("f16tof32({inner})"),
                 UnOp::F32ToF16 => format!("f32tof16({inner})"),
+                UnOp::AsInt => format!("asint({})", fmt_hlsl_expr(x, true, mode)),
+                UnOp::AsUint => format!("asuint({})", fmt_hlsl_expr(x, true, mode)),
+                UnOp::AsFloat => format!("asfloat({})", fmt_hlsl_expr(x, true, mode)),
             }
         }
         IrExpr::Binary(op, a, b) => {

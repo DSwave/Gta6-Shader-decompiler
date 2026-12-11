@@ -18,6 +18,8 @@ mod mem;
 mod tests;
 mod valu;
 
+pub use valu::{f16_to_f32, f32_to_f16};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WaveWidth {
     Wave32,
